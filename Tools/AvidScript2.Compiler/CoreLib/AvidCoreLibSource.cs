@@ -700,9 +700,207 @@ namespace AvidScript
         public string Category { get; set; }
     }
 
-    public class AvidActor
+    public struct FVector
+    {
+        public double X;
+        public double Y;
+        public double Z;
+
+        public FVector(double x, double y, double z)
+        {
+            X = x;
+            Y = y;
+            Z = z;
+        }
+
+        public static FVector Zero => new FVector(0.0, 0.0, 0.0);
+        public static FVector operator +(FVector a, FVector b) => new FVector(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+        public static FVector operator -(FVector a, FVector b) => new FVector(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+        public static FVector operator *(FVector v, double s) => new FVector(v.X * s, v.Y * s, v.Z * s);
+    }
+
+    public struct FRotator
+    {
+        public double Pitch;
+        public double Yaw;
+        public double Roll;
+
+        public FRotator(double pitch, double yaw, double roll)
+        {
+            Pitch = pitch;
+            Yaw = yaw;
+            Roll = roll;
+        }
+
+        public static FRotator Zero => new FRotator(0.0, 0.0, 0.0);
+    }
+
+    /// <summary>
+    /// Direct 1-opcode linear memory scratch buffer intrinsics for zero-allocation LWC vector/string FFI.
+    /// Layout: [0..4095] transient host calls, [4096..16383] inbound UFunction params, [16384..32767] outbound returns.
+    /// </summary>
+    public static class UeScratch
+    {
+        public const int HostOffset = 0;
+        public const int InboundParamsOffset = 4096;
+        public const int OutboundReturnOffset = 16384;
+
+        public static extern int ReadI32(int byteOffset);
+        public static extern void WriteI32(int byteOffset, int value);
+        public static extern long ReadI64(int byteOffset);
+        public static extern void WriteI64(int byteOffset, long value);
+        public static extern float ReadF32(int byteOffset);
+        public static extern void WriteF32(int byteOffset, float value);
+        public static extern double ReadF64(int byteOffset);
+        public static extern void WriteF64(int byteOffset, double value);
+        public static extern ushort ReadU16(int byteOffset);
+        public static extern void WriteU16(int byteOffset, ushort value);
+        public static extern string ReadStringUtf16(int byteOffset, int charCount);
+
+        public static int WriteStringUtf16(int byteOffset, string text)
+        {
+            if (text == null) return 0;
+            int len = text.Length;
+            for (int i = 0; i < len; i++)
+            {
+                WriteU16(byteOffset + (i << 1), (ushort)text[i]);
+            }
+            return len;
+        }
+
+        public static FVector ReadVector(int byteOffset)
+        {
+            return new FVector(ReadF64(byteOffset), ReadF64(byteOffset + 8), ReadF64(byteOffset + 16));
+        }
+
+        public static void WriteVector(int byteOffset, FVector v)
+        {
+            WriteF64(byteOffset, v.X);
+            WriteF64(byteOffset + 8, v.Y);
+            WriteF64(byteOffset + 16, v.Z);
+        }
+
+        public static FRotator ReadRotator(int byteOffset)
+        {
+            return new FRotator(ReadF64(byteOffset), ReadF64(byteOffset + 8), ReadF64(byteOffset + 16));
+        }
+
+        public static void WriteRotator(int byteOffset, FRotator r)
+        {
+            WriteF64(byteOffset, r.Pitch);
+            WriteF64(byteOffset + 8, r.Yaw);
+            WriteF64(byteOffset + 16, r.Roll);
+        }
+    }
+
+    public static class UeHost
+    {
+        [AvidImport("ue", "prop_get_i32")] public static extern int PropGetI32(long handle, int propIndex);
+        [AvidImport("ue", "prop_set_i32")] public static extern void PropSetI32(long handle, int propIndex, int value);
+        [AvidImport("ue", "prop_get_i64")] public static extern long PropGetI64(long handle, int propIndex);
+        [AvidImport("ue", "prop_set_i64")] public static extern void PropSetI64(long handle, int propIndex, long value);
+        [AvidImport("ue", "prop_get_f32")] public static extern float PropGetF32(long handle, int propIndex);
+        [AvidImport("ue", "prop_set_f32")] public static extern void PropSetF32(long handle, int propIndex, float value);
+        [AvidImport("ue", "prop_get_f64")] public static extern double PropGetF64(long handle, int propIndex);
+        [AvidImport("ue", "prop_set_f64")] public static extern void PropSetF64(long handle, int propIndex, double value);
+        [AvidImport("ue", "prop_get_bool")] public static extern int PropGetBool(long handle, int propIndex);
+        [AvidImport("ue", "prop_set_bool")] public static extern void PropSetBool(long handle, int propIndex, int value);
+        [AvidImport("ue", "prop_get_str")] public static extern int PropGetStr(long handle, int propIndex, int outOffset, int maxChars);
+        [AvidImport("ue", "prop_set_str")] public static extern void PropSetStr(long handle, int propIndex, int inOffset, int charCount);
+        [AvidImport("ue", "prop_get_vec3")] public static extern int PropGetVec3(long handle, int propIndex, int outOffset);
+        [AvidImport("ue", "prop_set_vec3")] public static extern void PropSetVec3(long handle, int propIndex, int inOffset);
+        [AvidImport("ue", "prop_get_rot3")] public static extern int PropGetRot3(long handle, int propIndex, int outOffset);
+        [AvidImport("ue", "prop_set_rot3")] public static extern void PropSetRot3(long handle, int propIndex, int inOffset);
+        [AvidImport("ue", "actor_get_location")] public static extern int ActorGetLocation(long handle, int outOffset);
+        [AvidImport("ue", "actor_set_location")] public static extern int ActorSetLocation(long handle, int inOffset);
+        [AvidImport("ue", "actor_get_rotation")] public static extern int ActorGetRotation(long handle, int outOffset);
+        [AvidImport("ue", "actor_set_rotation")] public static extern int ActorSetRotation(long handle, int inOffset);
+        [AvidImport("ue", "object_get_name")] public static extern int ObjectGetName(long handle, int outOffset, int maxChars);
+        [AvidImport("ue", "log_info")] public static extern void LogInfo(int inOffset, int charCount);
+
+        public static string ReadPropString(long handle, int propIndex)
+        {
+            int len = PropGetStr(handle, propIndex, UeScratch.HostOffset, 1024);
+            return len <= 0 ? "" : UeScratch.ReadStringUtf16(UeScratch.HostOffset, len);
+        }
+
+        public static void WritePropString(long handle, int propIndex, string value)
+        {
+            int len = UeScratch.WriteStringUtf16(UeScratch.HostOffset, value);
+            PropSetStr(handle, propIndex, UeScratch.HostOffset, len);
+        }
+
+        public static FVector ReadPropVector(long handle, int propIndex)
+        {
+            PropGetVec3(handle, propIndex, UeScratch.HostOffset);
+            return UeScratch.ReadVector(UeScratch.HostOffset);
+        }
+
+        public static void WritePropVector(long handle, int propIndex, FVector value)
+        {
+            UeScratch.WriteVector(UeScratch.HostOffset, value);
+            PropSetVec3(handle, propIndex, UeScratch.HostOffset);
+        }
+
+        public static FRotator ReadPropRotator(long handle, int propIndex)
+        {
+            PropGetRot3(handle, propIndex, UeScratch.HostOffset);
+            return UeScratch.ReadRotator(UeScratch.HostOffset);
+        }
+
+        public static void WritePropRotator(long handle, int propIndex, FRotator value)
+        {
+            UeScratch.WriteRotator(UeScratch.HostOffset, value);
+            PropSetRot3(handle, propIndex, UeScratch.HostOffset);
+        }
+    }
+
+    public class AvidObject
     {
         public long NativeHandle;
+
+        public string GetName()
+        {
+            int len = UeHost.ObjectGetName(NativeHandle, UeScratch.HostOffset, 512);
+            return len <= 0 ? "" : UeScratch.ReadStringUtf16(UeScratch.HostOffset, len);
+        }
+
+        public static void Log(string message)
+        {
+            int len = UeScratch.WriteStringUtf16(UeScratch.HostOffset, message);
+            UeHost.LogInfo(UeScratch.HostOffset, len);
+        }
+    }
+
+    public class AvidActor : AvidObject
+    {
+        public FVector GetActorLocation()
+        {
+            UeHost.ActorGetLocation(NativeHandle, UeScratch.HostOffset);
+            return UeScratch.ReadVector(UeScratch.HostOffset);
+        }
+
+        public bool SetActorLocation(FVector location)
+        {
+            UeScratch.WriteVector(UeScratch.HostOffset, location);
+            return UeHost.ActorSetLocation(NativeHandle, UeScratch.HostOffset) != 0;
+        }
+
+        public FRotator GetActorRotation()
+        {
+            UeHost.ActorGetRotation(NativeHandle, UeScratch.HostOffset);
+            return UeScratch.ReadRotator(UeScratch.HostOffset);
+        }
+
+        public bool SetActorRotation(FRotator rotation)
+        {
+            UeScratch.WriteRotator(UeScratch.HostOffset, rotation);
+            return UeHost.ActorSetRotation(NativeHandle, UeScratch.HostOffset) != 0;
+        }
+    }
+
+    public class AvidActorComponent : AvidObject
+    {
     }
 
     internal sealed class PendingTimer

@@ -25,7 +25,7 @@ public static class Program
 
         if (args.Length >= 1 && args[0] == "daemon")
         {
-            // Persistent line-delimited JSON stdin/stdout daemon (zero cold startup, <100ms incremental)
+            // Persistent line-delimited JSON stdin/stdout daemon (zero cold startup, <100ms incremental, pure in-memory IPC)
             string? line;
             while ((line = Console.ReadLine()) != null)
             {
@@ -35,6 +35,38 @@ public static class Program
                     using var doc = JsonDocument.Parse(line);
                     string cmd = doc.RootElement.GetProperty("cmd").GetString() ?? "";
                     if (cmd == "quit") break;
+                    if (cmd == "ping")
+                    {
+                        Console.WriteLine("{\"ok\":true,\"version\":\"2.0\"}");
+                        Console.Out.Flush();
+                        continue;
+                    }
+                    if (cmd == "compile_source")
+                    {
+                        string fileName = doc.RootElement.TryGetProperty("file_name", out var fnEl)
+                            ? (fnEl.GetString() ?? "Script.cs")
+                            : "Script.cs";
+                        string source = doc.RootElement.GetProperty("source").GetString() ?? "";
+                        var res = service.Compile(source, fileName);
+                        var payload = new
+                        {
+                            success = res.Success,
+                            wasm_base64 = res.Success && res.WasmBytes != null ? Convert.ToBase64String(res.WasmBytes) : "",
+                            wasm_size_bytes = res.WasmSizeBytes,
+                            wasm_sha256 = res.WasmSha256,
+                            roslyn_ms = res.RoslynMs,
+                            lower_ms = res.LowerMs,
+                            total_ms = res.TotalMs,
+                            defined_functions = res.DefinedFunctions,
+                            gc_types = res.GcTypes,
+                            exports = res.Exports,
+                            dynamic_ue_classes = res.DynamicUeClasses,
+                            diagnostics = res.Diagnostics
+                        };
+                        Console.WriteLine(JsonSerializer.Serialize(payload));
+                        Console.Out.Flush();
+                        continue;
+                    }
                     if (cmd == "compile")
                     {
                         string path = doc.RootElement.GetProperty("input").GetString()!;
@@ -42,14 +74,20 @@ public static class Program
                         var res = service.Compile(File.ReadAllText(path), Path.GetFileName(path));
                         if (res.Success && res.WasmBytes != null)
                         {
+                            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(output))!);
                             File.WriteAllBytes(output, res.WasmBytes);
                         }
                         Console.WriteLine(JsonSerializer.Serialize(res));
+                        Console.Out.Flush();
+                        continue;
                     }
+                    Console.WriteLine(JsonSerializer.Serialize(new { success = false, error = $"Unknown daemon command '{cmd}'" }));
+                    Console.Out.Flush();
                 }
                 catch (Exception ex)
                 {
                     Console.WriteLine(JsonSerializer.Serialize(new { success = false, error = ex.Message }));
+                    Console.Out.Flush();
                 }
             }
             return 0;

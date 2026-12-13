@@ -123,7 +123,9 @@ public sealed class WasmModulePlan
     // Intrinsic helper func indices
     public int StringConcatFuncIdx { get; set; } = -1;
     public int StringEqualsFuncIdx { get; set; } = -1;
+    public int ReadStringFromScratchFuncIdx { get; set; } = -1;
     public int DelegateCombineFuncIdx { get; set; } = -1;
+    public bool UsesLinearMemory { get; set; }
     public int TotalGlobals { get; private set; }
     private int _nextTypeId = 10; // 1=Object, 2=String, 3=Delegate, 4..9=RefCells/Boxes
 
@@ -455,7 +457,13 @@ public sealed class WasmModulePlan
             var sig = Asm.DecodeMethodSignature(key.MethodHandle, ctx);
             var (exportName, importInfo) = Asm.ReadMethodCustomAttributes(key.MethodHandle);
 
+            bool isScratchIntrinsic =
+                key.DeclaringType.FullName == "AvidScript.UeScratch" && mdef.RelativeVirtualAddress == 0 &&
+                key.MethodName is "ReadI32" or "WriteI32" or "ReadI64" or "WriteI64" or "ReadF32" or "WriteF32" or "ReadF64" or "WriteF64" or "ReadU16" or "WriteU16" or "ReadStringUtf16";
+            if (isScratchIntrinsic) UsesLinearMemory = true;
+
             bool isIntrinsic =
+                isScratchIntrinsic ||
                 (key.DeclaringType.Kind == CilTypeKind.String && mdef.RelativeVirtualAddress == 0 && key.MethodName is "get_Length" or "get_Chars" or "get_Item" or "Concat" or "Equals") ||
                 (key.DeclaringType.FullName == "System.Array" && mdef.RelativeVirtualAddress == 0 && key.MethodName == "get_Length") ||
                 (key.DeclaringType.Kind == CilTypeKind.Delegate && key.MethodName is ".ctor" or "Invoke");
@@ -771,9 +779,13 @@ public sealed class WasmModulePlan
             DelegateInvokers[sigKey] = (nextFuncIdx++, cur.CallIndirectTypeIdx, cur.DelSig);
         }
 
-        // 8. CoreLib intrinsics: String.Concat, String.Equals
+        // 8. CoreLib intrinsics: String.Concat, String.Equals, optional UeScratch.ReadStringUtf16
         StringConcatFuncIdx = nextFuncIdx++;
         StringEqualsFuncIdx = nextFuncIdx++;
+        if (UsesLinearMemory)
+        {
+            ReadStringFromScratchFuncIdx = nextFuncIdx++;
+        }
     }
 
     private bool IsAssignableTo(CilType concrete, CilType target)

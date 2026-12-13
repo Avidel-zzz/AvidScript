@@ -28,6 +28,7 @@ struct FAvidScriptDynamicFunctionSpec
 	FString ExportName;
 	FString ReturnType = TEXT("void");
 	TArray<FAvidScriptDynamicParameterSpec> Parameters;
+	bool bIsStatic = false;
 	bool bBlueprintCallable = true;
 	bool bBlueprintPure = false;
 	bool bBlueprintNativeEvent = false;
@@ -66,7 +67,13 @@ class AVIDSCRIPTRUNTIME_API UAvidScriptDynamicClass : public UBlueprintGenerated
 public:
 	uint32 StructuralGeneration = 0;
 	FString StructuralSignature;
+	TArray<FProperty*> OrderedScriptProperties;
 	TMap<FName, FAvidScriptDynamicFunctionHandler> FunctionHandlers;
+
+	FProperty* GetScriptPropertyByIndex(int32 PropIndex) const
+	{
+		return OrderedScriptProperties.IsValidIndex(PropIndex) ? OrderedScriptProperties[PropIndex] : nullptr;
+	}
 
 	void RegisterFunctionHandler(FName FunctionName, FAvidScriptDynamicFunctionHandler Handler);
 	const FAvidScriptDynamicFunctionHandler* FindFunctionHandler(FName FunctionName) const;

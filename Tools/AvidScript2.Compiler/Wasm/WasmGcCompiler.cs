@@ -95,18 +95,52 @@ public sealed class WasmGcCompiler
         definedBodies.Add(EmitStringConcat());
         definedFuncTypes.Add(fnObjObjToI32);
         definedBodies.Add(EmitStringEquals());
+        if (_plan.UsesLinearMemory)
+        {
+            int fnI32I32ToObj = _plan.InternFuncType(new WasmFuncSig(
+                new[] { WasmValType.I32, WasmValType.I32 },
+                new[] { WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx) }));
+            definedFuncTypes.Add(fnI32I32ToObj);
+            definedBodies.Add(EmitReadStringFromScratch());
+        }
 
         // Assemble final WASM binary in strict WebAssembly 3.0 section order
         var wasm = new WasmByteBuffer(8192);
         wasm.WriteBytes(new byte[] { 0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00 });
 
-        // Section 1: Type (single rec group containing all GC + func types)
+        // Allocate standalone top-level func types for host imports OUTSIDE the GC rec group.
+        // Under WasmGC isorecursive typing, a func type inside a multi-type rec group is distinct
+        // from a standalone host func type created via wasm_functype_new.
+        var standaloneImportTypes = new List<WasmFuncSig>();
+        var standaloneImportTypeMap = new Dictionary<string, int>(StringComparer.Ordinal);
+        int baseStandaloneIdx = _plan.RecTypeWriters.Count;
+        foreach (var imp in _plan.ImportedMethods)
+        {
+            var sig = _plan.BuildWasmMethodSig(imp.Signature, imp.IsStatic);
+            if (!standaloneImportTypeMap.TryGetValue(sig.SigKey, out int typeIdx))
+            {
+                typeIdx = baseStandaloneIdx + standaloneImportTypes.Count;
+                standaloneImportTypes.Add(sig);
+                standaloneImportTypeMap[sig.SigKey] = typeIdx;
+            }
+            imp.FuncTypeIdx = typeIdx;
+        }
+
+        // Section 1: Type (1 GC rec group + N standalone host import func types)
         {
             var sec = new WasmByteBuffer(1024);
-            sec.WriteUleb32(1); // 1 top-level rec group
-            sec.WriteByte(0x4E); // rec
+            sec.WriteUleb32(1 + standaloneImportTypes.Count);
+            sec.WriteByte(0x4E); // rec group for GC types & internal func types
             sec.WriteUleb32(_plan.RecTypeWriters.Count);
             foreach (var w in _plan.RecTypeWriters) w(sec);
+            foreach (var sig in standaloneImportTypes)
+            {
+                sec.WriteByte(0x60);
+                sec.WriteUleb32(sig.Params.Length);
+                foreach (var p in sig.Params) p.WriteTo(sec);
+                sec.WriteUleb32(sig.Results.Length);
+                foreach (var r in sig.Results) r.WriteTo(sec);
+            }
             wasm.WriteSection(1, sec);
         }
 
@@ -133,8 +167,8 @@ public sealed class WasmGcCompiler
             wasm.WriteSection(3, sec);
         }
 
-        // Section 4: Table (delegate funcref table if needed)
-        if (_plan.FuncTableEntries.Count > 0)
+        // Section 4: Table (delegate funcref table if any delegate target or invoker exists)
+        if (_plan.FuncTableEntries.Count > 0 || _plan.DelegateInvokers.Count > 0)
         {
             var sec = new WasmByteBuffer(16);
             sec.WriteUleb32(1);
@@ -142,6 +176,16 @@ public sealed class WasmGcCompiler
             sec.WriteByte(0x00); // min only
             sec.WriteUleb32(1 + _plan.FuncTableEntries.Count);
             wasm.WriteSection(4, sec);
+        }
+
+        // Section 5: Memory (1 page = 64 KiB scratch buffer for LWC vectors/strings when UeScratch is used)
+        if (_plan.UsesLinearMemory)
+        {
+            var sec = new WasmByteBuffer(8);
+            sec.WriteUleb32(1);
+            sec.WriteByte(0x00); // min only
+            sec.WriteUleb32(1);  // 1 page (64 KiB)
+            wasm.WriteSection(5, sec);
         }
 
         // Section 13 (0x0D): Tag (MUST precede Global section!)
@@ -177,13 +221,20 @@ public sealed class WasmGcCompiler
         // Section 7: Export
         {
             var exports = _plan.DefinedMethods.Where(m => m.ExportName != null).ToList();
-            var sec = new WasmByteBuffer(exports.Count * 24 + 8);
-            sec.WriteUleb32(exports.Count);
+            int exportCount = exports.Count + (_plan.UsesLinearMemory ? 1 : 0);
+            var sec = new WasmByteBuffer(exportCount * 24 + 16);
+            sec.WriteUleb32(exportCount);
             foreach (var exp in exports)
             {
                 sec.WriteUtf8String(exp.ExportName!);
                 sec.WriteByte(0x00); // func
                 sec.WriteUleb32(exp.FuncIdx);
+            }
+            if (_plan.UsesLinearMemory)
+            {
+                sec.WriteUtf8String("memory");
+                sec.WriteByte(0x02); // memory
+                sec.WriteUleb32(0);
             }
             wasm.WriteSection(7, sec);
         }
@@ -506,6 +557,44 @@ public sealed class WasmGcCompiler
             b.EmitStructGet(WasmModulePlan.DelegateTypeIdx, 2); // table_slot
             b.EmitCallIndirect(callIndirectTypeIdx);
         }
+        b.EmitEnd();
+        return b;
+    }
+
+    private WasmByteBuffer EmitReadStringFromScratch()
+    {
+        // param 0: byteOffset (i32), param 1: charCount (i32) -> (ref null Object)
+        var b = new WasmByteBuffer(128);
+        // locals: 2: arr (ref null CharArr), 3: i (i32)
+        b.WriteUleb32(2);
+        b.WriteUleb32(1); WasmValType.RefNull(WasmModulePlan.CharArrayTypeIdx).WriteTo(b); // local 2
+        b.WriteUleb32(1); WasmValType.I32.WriteTo(b); // local 3
+
+        // arr = array.new_default(charCount)
+        b.EmitLocalGet(1);
+        b.EmitArrayNewDefault(WasmModulePlan.CharArrayTypeIdx);
+        b.EmitLocalSet(2);
+
+        // for (i = 0; i < charCount; i++) arr[i] = i32.load16_u(byteOffset + (i << 1))
+        b.EmitI32Const(0); b.EmitLocalSet(3);
+        b.EmitBlockVoid(); b.EmitLoopVoid();
+        b.EmitLocalGet(3); b.EmitLocalGet(1); b.WriteByte(0x4E); b.EmitBrIf(1); // i >= charCount
+        b.EmitLocalGet(2);
+        b.EmitLocalGet(3);
+        b.EmitLocalGet(0);
+        b.EmitLocalGet(3); b.EmitI32Const(1); b.WriteByte(0x74); // i << 1
+        b.WriteByte(0x6A); // byteOffset + (i << 1)
+        b.WriteByte(0x2F); b.WriteUleb32(0); b.WriteUleb32(0); // i32.load16_u
+        b.EmitArraySet(WasmModulePlan.CharArrayTypeIdx);
+        b.EmitLocalGet(3); b.EmitI32Const(1); b.WriteByte(0x6A); b.EmitLocalSet(3);
+        b.EmitBr(0);
+        b.EmitEnd(); b.EmitEnd();
+
+        // return struct.new String(type_id=2, arr as non-null)
+        b.EmitI32Const(2);
+        b.EmitLocalGet(2);
+        b.EmitRefAsNonNull();
+        b.EmitStructNew(WasmModulePlan.StringTypeIdx);
         b.EmitEnd();
         return b;
     }
@@ -2434,6 +2523,45 @@ public sealed class WasmGcCompiler
 
     private void EmitIntrinsicCall(WasmByteBuffer b, CilMethodKey target, WasmMethodInfo mInfo, List<WasmValType> stack, MethodEmitState s)
     {
+        if (target.DeclaringType.FullName == "AvidScript.UeScratch")
+        {
+            switch (target.MethodName)
+            {
+                case "ReadI32":
+                    b.WriteByte(0x28); b.WriteUleb32(0); b.WriteUleb32(0); // i32.load
+                    Pop(stack, 1); stack.Add(WasmValType.I32); return;
+                case "WriteI32":
+                    b.WriteByte(0x36); b.WriteUleb32(0); b.WriteUleb32(0); // i32.store
+                    Pop(stack, 2); return;
+                case "ReadI64":
+                    b.WriteByte(0x29); b.WriteUleb32(0); b.WriteUleb32(0); // i64.load
+                    Pop(stack, 1); stack.Add(WasmValType.I64); return;
+                case "WriteI64":
+                    b.WriteByte(0x37); b.WriteUleb32(0); b.WriteUleb32(0); // i64.store
+                    Pop(stack, 2); return;
+                case "ReadF32":
+                    b.WriteByte(0x2A); b.WriteUleb32(0); b.WriteUleb32(0); // f32.load
+                    Pop(stack, 1); stack.Add(WasmValType.F32); return;
+                case "WriteF32":
+                    b.WriteByte(0x38); b.WriteUleb32(0); b.WriteUleb32(0); // f32.store
+                    Pop(stack, 2); return;
+                case "ReadF64":
+                    b.WriteByte(0x2B); b.WriteUleb32(0); b.WriteUleb32(0); // f64.load
+                    Pop(stack, 1); stack.Add(WasmValType.F64); return;
+                case "WriteF64":
+                    b.WriteByte(0x39); b.WriteUleb32(0); b.WriteUleb32(0); // f64.store
+                    Pop(stack, 2); return;
+                case "ReadU16":
+                    b.WriteByte(0x2F); b.WriteUleb32(0); b.WriteUleb32(0); // i32.load16_u
+                    Pop(stack, 1); stack.Add(WasmValType.I32); return;
+                case "WriteU16":
+                    b.WriteByte(0x3B); b.WriteUleb32(0); b.WriteUleb32(0); // i32.store16
+                    Pop(stack, 2); return;
+                case "ReadStringUtf16":
+                    b.EmitCall(_plan.ReadStringFromScratchFuncIdx);
+                    Pop(stack, 2); stack.Add(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)); return;
+            }
+        }
         if (target.DeclaringType.Kind == CilTypeKind.String)
         {
             switch (target.MethodName)

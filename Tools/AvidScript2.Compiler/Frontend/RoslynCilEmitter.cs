@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json.Serialization;
 using AvidScript2.Compiler.CoreLib;
 using Microsoft.CodeAnalysis;
@@ -33,6 +34,7 @@ public sealed record DynamicUeFunctionMetadata(
     [property: JsonPropertyName("export_name")] string ExportName,
     [property: JsonPropertyName("return_type")] string ReturnType,
     [property: JsonPropertyName("parameters")] IReadOnlyList<DynamicUeParameterMetadata> Parameters,
+    [property: JsonPropertyName("is_static")] bool IsStatic,
     [property: JsonPropertyName("blueprint_callable")] bool BlueprintCallable,
     [property: JsonPropertyName("blueprint_pure")] bool BlueprintPure,
     [property: JsonPropertyName("blueprint_native_event")] bool BlueprintNativeEvent,
@@ -61,7 +63,8 @@ public sealed class CilEmitResult
 
 /// <summary>
 /// Compiles standard C# source directly to an in-memory ECMA-335 PE/CIL stream using bundled Roslyn.
-/// Keeps the parsed CoreLib tree cached so incremental warm compiles complete in milliseconds.
+/// Keeps the parsed CoreLib tree cached and automatically synthesizes instance dispatch/property-sync
+/// glue for [UClass] types so gameplay C# needs zero [AvidExport] or manual marshaling boilerplate.
 /// </summary>
 public sealed class RoslynCilEmitter
 {
@@ -83,6 +86,12 @@ public sealed class RoslynCilEmitter
             deterministic: true,
             concurrentBuild: false));
 
+    private sealed record SynthesizedClassInfo(
+        INamedTypeSymbol Symbol,
+        DynamicUeClassMetadata Metadata,
+        List<(int Index, IPropertySymbol Symbol, string NormType)> SyncedProps,
+        List<(IMethodSymbol Symbol, DynamicUeFunctionMetadata Meta)> InstanceFuncs);
+
     public CilEmitResult Emit(IReadOnlyDictionary<string, string> userSources, string moduleName = "AvidScript2.Module")
     {
         var sw = Stopwatch.StartNew();
@@ -96,6 +105,14 @@ public sealed class RoslynCilEmitter
         var compilation = BaseCoreCompilation
             .WithAssemblyName(moduleName)
             .AddSyntaxTrees(userTrees);
+
+        var (ueClasses, synthClasses) = ExtractUeClasses(compilation);
+        string? glueSource = BuildDynamicGlueSource(synthClasses);
+        if (glueSource != null)
+        {
+            compilation = compilation.AddSyntaxTrees(
+                CSharpSyntaxTree.ParseText(glueSource, ParseOptions, path: "AvidScript2.DynamicGlue.g.cs"));
+        }
 
         using var peStream = new MemoryStream(capacity: 32 * 1024);
         EmitResult emitResult = compilation.Emit(peStream);
@@ -115,35 +132,32 @@ public sealed class RoslynCilEmitter
             })
             .ToList();
 
-        var ueClasses = emitResult.Success
-            ? ExtractUeClasses(compilation)
-            : Array.Empty<DynamicUeClassMetadata>();
-
         sw.Stop();
         return new CilEmitResult
         {
             Success = emitResult.Success,
             PeBytes = emitResult.Success ? peStream.ToArray() : null,
             Diagnostics = diagnostics,
-            DynamicUeClasses = ueClasses,
+            DynamicUeClasses = emitResult.Success ? ueClasses : Array.Empty<DynamicUeClassMetadata>(),
             RoslynMs = sw.Elapsed.TotalMilliseconds
         };
     }
 
-    private static IReadOnlyList<DynamicUeClassMetadata> ExtractUeClasses(CSharpCompilation compilation)
+    private static (IReadOnlyList<DynamicUeClassMetadata>, List<SynthesizedClassInfo>) ExtractUeClasses(CSharpCompilation compilation)
     {
         var list = new List<DynamicUeClassMetadata>();
-        CollectTypes(compilation.Assembly.GlobalNamespace, list);
-        return list;
+        var synth = new List<SynthesizedClassInfo>();
+        CollectTypes(compilation.Assembly.GlobalNamespace, list, synth);
+        return (list, synth);
     }
 
-    private static void CollectTypes(INamespaceSymbol ns, List<DynamicUeClassMetadata> output)
+    private static void CollectTypes(INamespaceSymbol ns, List<DynamicUeClassMetadata> output, List<SynthesizedClassInfo> synth)
     {
         foreach (var member in ns.GetMembers())
         {
             if (member is INamespaceSymbol childNs)
             {
-                CollectTypes(childNs, output);
+                CollectTypes(childNs, output, synth);
             }
             else if (member is INamedTypeSymbol typeSymbol)
             {
@@ -151,7 +165,9 @@ public sealed class RoslynCilEmitter
                 if (uclassAttr != null)
                 {
                     var props = new List<DynamicUePropertyMetadata>();
+                    var syncedProps = new List<(int Index, IPropertySymbol Symbol, string NormType)>();
                     var funcs = new List<DynamicUeFunctionMetadata>();
+                    var instanceFuncs = new List<(IMethodSymbol Symbol, DynamicUeFunctionMetadata Meta)>();
 
                     foreach (var m in typeSymbol.GetMembers())
                     {
@@ -160,14 +176,21 @@ public sealed class RoslynCilEmitter
                             var uprop = FindAttribute(prop, "AvidScript.UPropertyAttribute");
                             if (uprop != null)
                             {
+                                string dispType = NormalizeUeTypeName(prop.Type);
+                                int propIndex = props.Count;
                                 props.Add(new DynamicUePropertyMetadata(
                                     Name: prop.Name,
-                                    Type: prop.Type.ToDisplayString(),
+                                    Type: dispType,
                                     EditAnywhere: GetBoolNamedArg(uprop, "EditAnywhere"),
                                     BlueprintReadWrite: GetBoolNamedArg(uprop, "BlueprintReadWrite"),
                                     BlueprintReadOnly: GetBoolNamedArg(uprop, "BlueprintReadOnly"),
                                     Category: GetStringNamedArg(uprop, "Category") ?? "AvidScript",
                                     ReplicatedUsing: GetStringNamedArg(uprop, "ReplicatedUsing")));
+                                if (prop.GetMethod?.DeclaredAccessibility == Accessibility.Public &&
+                                    prop.SetMethod?.DeclaredAccessibility == Accessibility.Public)
+                                {
+                                    syncedProps.Add((propIndex, prop, dispType));
+                                }
                             }
                         }
                         else if (m is IMethodSymbol method && method.MethodKind == MethodKind.Ordinary)
@@ -180,13 +203,14 @@ public sealed class RoslynCilEmitter
                                     ? exportAttr.ConstructorArguments[0].Value?.ToString() ?? $"{typeSymbol.Name}_{method.Name}"
                                     : $"{typeSymbol.Name}_{method.Name}";
 
-                                funcs.Add(new DynamicUeFunctionMetadata(
+                                var fMeta = new DynamicUeFunctionMetadata(
                                     Name: method.Name,
                                     ExportName: exportName,
-                                    ReturnType: method.ReturnType.ToDisplayString(),
+                                    ReturnType: NormalizeUeTypeName(method.ReturnType),
                                     Parameters: method.Parameters
-                                        .Select(p => new DynamicUeParameterMetadata(p.Name, p.Type.ToDisplayString()))
+                                        .Select(p => new DynamicUeParameterMetadata(p.Name, NormalizeUeTypeName(p.Type)))
                                         .ToList(),
+                                    IsStatic: method.IsStatic,
                                     BlueprintCallable: GetBoolNamedArg(ufunc, "BlueprintCallable"),
                                     BlueprintPure: GetBoolNamedArg(ufunc, "BlueprintPure"),
                                     BlueprintNativeEvent: GetBoolNamedArg(ufunc, "BlueprintNativeEvent"),
@@ -194,21 +218,236 @@ public sealed class RoslynCilEmitter
                                     ClientRpc: GetBoolNamedArg(ufunc, "Client"),
                                     MulticastRpc: GetBoolNamedArg(ufunc, "NetMulticast"),
                                     Reliable: GetBoolNamedArg(ufunc, "Reliable"),
-                                    Category: GetStringNamedArg(ufunc, "Category") ?? "AvidScript"));
+                                    Category: GetStringNamedArg(ufunc, "Category") ?? "AvidScript");
+
+                                funcs.Add(fMeta);
+                                if (!method.IsStatic && exportAttr == null)
+                                {
+                                    instanceFuncs.Add((method, fMeta));
+                                }
                             }
                         }
                     }
 
-                    output.Add(new DynamicUeClassMetadata(
+                    var classMeta = new DynamicUeClassMetadata(
                         Name: typeSymbol.Name,
                         BaseClass: typeSymbol.BaseType?.Name ?? "Object",
                         Blueprintable: GetBoolNamedArg(uclassAttr, "Blueprintable"),
                         BlueprintType: GetBoolNamedArg(uclassAttr, "BlueprintType"),
                         Properties: props,
-                        Functions: funcs));
+                        Functions: funcs);
+
+                    output.Add(classMeta);
+                    if (instanceFuncs.Count > 0)
+                    {
+                        synth.Add(new SynthesizedClassInfo(typeSymbol, classMeta, syncedProps, instanceFuncs));
+                    }
                 }
             }
         }
+    }
+
+    private static string? BuildDynamicGlueSource(List<SynthesizedClassInfo> synthClasses)
+    {
+        if (synthClasses.Count == 0) return null;
+
+        var sb = new StringBuilder(2048);
+        sb.AppendLine("namespace AvidScript2.GeneratedGlue");
+        sb.AppendLine("{");
+        sb.AppendLine("    public static class __AvidGlueDispatch");
+        sb.AppendLine("    {");
+
+        for (int ci = 0; ci < synthClasses.Count; ci++)
+        {
+            var cls = synthClasses[ci];
+            string fqType = cls.Symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            sb.AppendLine($"        private static System.Collections.Generic.List<long> _keys_{ci};");
+            sb.AppendLine($"        private static System.Collections.Generic.List<{fqType}> _objs_{ci};");
+            sb.AppendLine($"        private static {fqType} GetOrCreate_{ci}(long handle)");
+            sb.AppendLine("        {");
+            sb.AppendLine($"            if (_keys_{ci} == null) {{ _keys_{ci} = new System.Collections.Generic.List<long>(); _objs_{ci} = new System.Collections.Generic.List<{fqType}>(); }}");
+            sb.AppendLine($"            int n = _keys_{ci}.Count;");
+            sb.AppendLine("            for (int i = 0; i < n; i++)");
+            sb.AppendLine("            {");
+            sb.AppendLine($"                if (_keys_{ci}[i] == handle) {{ var existing = _objs_{ci}[i]; existing.NativeHandle = handle; return existing; }}");
+            sb.AppendLine("            }");
+            sb.AppendLine($"            var created = new {fqType}();");
+            sb.AppendLine("            created.NativeHandle = handle;");
+            sb.AppendLine($"            _keys_{ci}.Add(handle);");
+            sb.AppendLine($"            _objs_{ci}.Add(created);");
+            sb.AppendLine("            return created;");
+            sb.AppendLine("        }");
+
+            sb.AppendLine($"        private static void Unbind_{ci}(long handle)");
+            sb.AppendLine("        {");
+            sb.AppendLine($"            if (_keys_{ci} == null) return;");
+            sb.AppendLine($"            int n = _keys_{ci}.Count;");
+            sb.AppendLine("            for (int i = 0; i < n; i++)");
+            sb.AppendLine("            {");
+            sb.AppendLine($"                if (_keys_{ci}[i] == handle) {{ _keys_{ci}[i] = 0; _objs_{ci}[i] = null; return; }}");
+            sb.AppendLine("            }");
+            sb.AppendLine("        }");
+
+            foreach (var (mSym, fMeta) in cls.InstanceFuncs)
+            {
+                string wasmRetType = ToWasmGlueReturnType(fMeta.ReturnType);
+                var paramDecls = new List<string> { "long __handle" };
+                var callArgs = new List<string>();
+                for (int pi = 0; pi < fMeta.Parameters.Count; pi++)
+                {
+                    var p = fMeta.Parameters[pi];
+                    string pName = $"__p{pi}";
+                    switch (p.Type)
+                    {
+                        case "int":
+                        case "long":
+                        case "float":
+                        case "double":
+                            paramDecls.Add($"{p.Type} {pName}");
+                            callArgs.Add(pName);
+                            break;
+                        case "bool":
+                            paramDecls.Add($"int {pName}");
+                            callArgs.Add($"({pName} != 0)");
+                            break;
+                        case "FVector":
+                            paramDecls.Add($"int {pName}_off");
+                            callArgs.Add($"AvidScript.UeScratch.ReadVector({pName}_off)");
+                            break;
+                        case "FRotator":
+                            paramDecls.Add($"int {pName}_off");
+                            callArgs.Add($"AvidScript.UeScratch.ReadRotator({pName}_off)");
+                            break;
+                        case "string":
+                            paramDecls.Add($"int {pName}_off");
+                            callArgs.Add($"AvidScript.UeScratch.ReadStringUtf16({pName}_off + 4, AvidScript.UeScratch.ReadI32({pName}_off))");
+                            break;
+                        default:
+                            paramDecls.Add($"long {pName}");
+                            callArgs.Add(pName);
+                            break;
+                    }
+                }
+
+                sb.AppendLine($"        [AvidScript.AvidExport(\"{fMeta.ExportName}\")]");
+                sb.AppendLine($"        public static {wasmRetType} __Dispatch_{ci}_{mSym.Name}({string.Join(", ", paramDecls)})");
+                sb.AppendLine("        {");
+                sb.AppendLine($"            var __self = GetOrCreate_{ci}(__handle);");
+
+                // Pull authoritative UE UPROPERTY values before calling C# method
+                foreach (var (propIdx, propSym, normType) in cls.SyncedProps)
+                {
+                    EmitPullProperty(sb, propIdx, propSym.Name, normType);
+                }
+
+                sb.AppendLine("            try");
+                sb.AppendLine("            {");
+                string invocation = $"__self.{mSym.Name}({string.Join(", ", callArgs)})";
+                switch (fMeta.ReturnType)
+                {
+                    case "void":
+                        sb.AppendLine($"                {invocation};");
+                        break;
+                    case "bool":
+                        sb.AppendLine($"                return {invocation} ? 1 : 0;");
+                        break;
+                    case "string":
+                        sb.AppendLine($"                string __r = {invocation};");
+                        sb.AppendLine("                return AvidScript.UeScratch.WriteStringUtf16(AvidScript.UeScratch.OutboundReturnOffset, __r);");
+                        break;
+                    case "FVector":
+                        sb.AppendLine($"                AvidScript.UeScratch.WriteVector(AvidScript.UeScratch.OutboundReturnOffset, {invocation});");
+                        break;
+                    case "FRotator":
+                        sb.AppendLine($"                AvidScript.UeScratch.WriteRotator(AvidScript.UeScratch.OutboundReturnOffset, {invocation});");
+                        break;
+                    default:
+                        sb.AppendLine($"                return {invocation};");
+                        break;
+                }
+                sb.AppendLine("            }");
+                sb.AppendLine("            finally");
+                sb.AppendLine("            {");
+                foreach (var (propIdx, propSym, normType) in cls.SyncedProps)
+                {
+                    EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                }
+                sb.AppendLine("            }");
+                sb.AppendLine("        }");
+            }
+        }
+
+        sb.AppendLine("        [AvidScript.AvidExport(\"__avid_unbind_actor\")]");
+        sb.AppendLine("        public static void __AvidUnbindActor(long handle)");
+        sb.AppendLine("        {");
+        for (int ci = 0; ci < synthClasses.Count; ci++)
+        {
+            sb.AppendLine($"            Unbind_{ci}(handle);");
+        }
+        sb.AppendLine("        }");
+
+        sb.AppendLine("        [AvidScript.AvidExport(\"__avid_pump_tick\")]");
+        sb.AppendLine("        public static int __AvidPumpTick() => AvidScript.AvidScheduler.PumpTick();");
+
+        sb.AppendLine("    }");
+        sb.AppendLine("}");
+        return sb.ToString();
+    }
+
+    private static void EmitPullProperty(StringBuilder sb, int propIdx, string propName, string normType)
+    {
+        switch (normType)
+        {
+            case "int": sb.AppendLine($"            __self.{propName} = AvidScript.UeHost.PropGetI32(__handle, {propIdx});"); break;
+            case "long": sb.AppendLine($"            __self.{propName} = AvidScript.UeHost.PropGetI64(__handle, {propIdx});"); break;
+            case "float": sb.AppendLine($"            __self.{propName} = AvidScript.UeHost.PropGetF32(__handle, {propIdx});"); break;
+            case "double": sb.AppendLine($"            __self.{propName} = AvidScript.UeHost.PropGetF64(__handle, {propIdx});"); break;
+            case "bool": sb.AppendLine($"            __self.{propName} = AvidScript.UeHost.PropGetBool(__handle, {propIdx}) != 0;"); break;
+            case "string": sb.AppendLine($"            __self.{propName} = AvidScript.UeHost.ReadPropString(__handle, {propIdx});"); break;
+            case "FVector": sb.AppendLine($"            __self.{propName} = AvidScript.UeHost.ReadPropVector(__handle, {propIdx});"); break;
+            case "FRotator": sb.AppendLine($"            __self.{propName} = AvidScript.UeHost.ReadPropRotator(__handle, {propIdx});"); break;
+        }
+    }
+
+    private static void EmitPushProperty(StringBuilder sb, int propIdx, string propName, string normType)
+    {
+        switch (normType)
+        {
+            case "int": sb.AppendLine($"                AvidScript.UeHost.PropSetI32(__handle, {propIdx}, __self.{propName});"); break;
+            case "long": sb.AppendLine($"                AvidScript.UeHost.PropSetI64(__handle, {propIdx}, __self.{propName});"); break;
+            case "float": sb.AppendLine($"                AvidScript.UeHost.PropSetF32(__handle, {propIdx}, __self.{propName});"); break;
+            case "double": sb.AppendLine($"                AvidScript.UeHost.PropSetF64(__handle, {propIdx}, __self.{propName});"); break;
+            case "bool": sb.AppendLine($"                AvidScript.UeHost.PropSetBool(__handle, {propIdx}, __self.{propName} ? 1 : 0);"); break;
+            case "string": sb.AppendLine($"                AvidScript.UeHost.WritePropString(__handle, {propIdx}, __self.{propName});"); break;
+            case "FVector": sb.AppendLine($"                AvidScript.UeHost.WritePropVector(__handle, {propIdx}, __self.{propName});"); break;
+            case "FRotator": sb.AppendLine($"                AvidScript.UeHost.WritePropRotator(__handle, {propIdx}, __self.{propName});"); break;
+        }
+    }
+
+    private static string ToWasmGlueReturnType(string normType) => normType switch
+    {
+        "void" => "void",
+        "int" => "int",
+        "long" => "long",
+        "float" => "float",
+        "double" => "double",
+        "bool" => "int",
+        "string" => "int",
+        "FVector" => "void",
+        "FRotator" => "void",
+        _ => "long"
+    };
+
+    private static string NormalizeUeTypeName(ITypeSymbol type)
+    {
+        string s = type.ToDisplayString();
+        return s switch
+        {
+            "AvidScript.FVector" => "FVector",
+            "AvidScript.FRotator" => "FRotator",
+            "AvidScript.FTransform" => "FTransform",
+            _ => s
+        };
     }
 
     private static AttributeData? FindAttribute(ISymbol symbol, string fullMetadataName)

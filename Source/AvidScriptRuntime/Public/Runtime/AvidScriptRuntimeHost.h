@@ -1,0 +1,73 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "DynamicTypes/AvidScriptDynamicClass.h"
+#include "Safety/AvidScriptObjectRegistry.h"
+#include "Templates/SharedPointer.h"
+#include "Templates/UniquePtr.h"
+
+class FAvidScriptWasmEngine;
+class FAvidScriptWasmInstance;
+class FAvidScriptWasmModule;
+
+struct FAvidScriptModuleReloadResult
+{
+	bool bSucceeded = false;
+	bool bAnyStructuralChange = false;
+	FString ModuleId;
+	FString WasmSha256;
+	double LoadAndInstantiateMs = 0.0;
+	TArray<FName> RegisteredClasses;
+	TArray<FName> StructurallyReloadedClasses;
+};
+
+/**
+ * AvidScript 2.0 end-to-end runtime host:
+ * - Owns Wasmtime v45 (WasmGC + Wasm Exceptions + Epoch watchdog) engine
+ * - Owns {Slot, Generation} FAvidScriptObjectRegistry for fail-closed UObject safety
+ * - Loads/hot-reloads WasmGC modules transactionally (candidate failure preserves live state)
+ * - Synthesizes/reinstances dynamic UClasses from `avidscript2.dynamic_types` custom section
+ * - Binds generalized UE FFI host imports (O(1) property access, 64-bit LWC FVector/FRotator, UTF-16 FString)
+ */
+class AVIDSCRIPTRUNTIME_API FAvidScriptRuntimeHost
+{
+public:
+	struct FLoadedModule;
+
+	FAvidScriptRuntimeHost();
+	~FAvidScriptRuntimeHost();
+
+	static FAvidScriptRuntimeHost& Get();
+
+	bool Initialize(FString& OutError);
+	bool IsInitialized() const { return WasmEngine.IsValid(); }
+
+	bool LoadOrReloadModule(
+		const FString& ModuleId,
+		TConstArrayView<uint8> WasmBytes,
+		FAvidScriptModuleReloadResult& OutResult,
+		FString& OutError);
+
+	bool PumpAsyncTicks(const FString& ModuleId, int32& OutCompletedCount, FString& OutError);
+	bool UnloadModule(const FString& ModuleId);
+	void Shutdown();
+
+	FAvidScriptObjectRegistry& GetObjectRegistry() { return ObjectRegistry; }
+	const FAvidScriptObjectRegistry& GetObjectRegistry() const { return ObjectRegistry; }
+	FString GetLastRuntimeError() const { return LastRuntimeError; }
+
+private:
+	void BuildHostImports(TArray<struct FAvidScriptWasmHostImport>& OutImports);
+	UObject* ResolveHandleChecked(int64 PackedHandle, FString& OutTrapMessage) const;
+	FProperty* ResolveScriptPropertyChecked(int64 PackedHandle, int32 PropIndex, UObject*& OutObject, FString& OutTrapMessage) const;
+	void BindDynamicClassFunctions(
+		UAvidScriptDynamicClass* DynClass,
+		const FAvidScriptDynamicClassSpec& Spec,
+		const TSharedRef<FLoadedModule>& LoadedMod);
+
+	TSharedPtr<FAvidScriptWasmEngine> WasmEngine;
+	FAvidScriptObjectRegistry ObjectRegistry;
+	TMap<FString, TSharedPtr<FLoadedModule>> LoadedModules;
+	FString LastRuntimeError;
+	uint64 DefaultEpochDeadline = 100000;
+};

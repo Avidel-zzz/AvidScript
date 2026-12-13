@@ -1,0 +1,1001 @@
+#include "Runtime/AvidScriptRuntimeHost.h"
+
+#include "AvidScriptHash.h"
+#include "AvidScriptWasmEngine.h"
+#include "GameFramework/Actor.h"
+#include "HAL/PlatformTime.h"
+#include "UObject/UnrealType.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogAvidScript2Runtime, Log, All);
+
+namespace AvidScript2RuntimeHostInternal
+{
+	constexpr int32 ScratchInboundParamsOffset = 4096;
+	constexpr int32 ScratchInboundParamStride = 256;
+	constexpr int32 ScratchOutboundReturnOffset = 16384;
+
+	static FString NormalizeScalarToken(const FString& Raw)
+	{
+		FString T = Raw.TrimStartAndEnd();
+		if (T == TEXT("System.Int32") || T == TEXT("int")) return TEXT("int");
+		if (T == TEXT("System.Int64") || T == TEXT("long")) return TEXT("long");
+		if (T == TEXT("System.Single") || T == TEXT("float")) return TEXT("float");
+		if (T == TEXT("System.Double") || T == TEXT("double")) return TEXT("double");
+		if (T == TEXT("System.Boolean") || T == TEXT("bool")) return TEXT("bool");
+		if (T == TEXT("System.String") || T == TEXT("string")) return TEXT("string");
+		if (T == TEXT("System.Void") || T == TEXT("void")) return TEXT("void");
+		return T;
+	}
+
+	static bool ValidateScratchRange(const TArrayView<uint8>& Mem, int32 Offset, int32 ByteCount, FString& OutTrap)
+	{
+		if (Offset < 0 || ByteCount < 0 || static_cast<int64>(Offset) + static_cast<int64>(ByteCount) > Mem.Num())
+		{
+			OutTrap = FString::Printf(TEXT("WASM scratch memory out of bounds (offset=%d, bytes=%d, size=%d)."), Offset, ByteCount, Mem.Num());
+			return false;
+		}
+		return true;
+	}
+
+	static bool ReadUtf16FromScratch(const TArrayView<uint8>& Mem, int32 Offset, int32 CharCount, FString& OutString, FString& OutTrap)
+	{
+		OutString.Reset();
+		if (CharCount <= 0)
+		{
+			return true;
+		}
+		if (!ValidateScratchRange(Mem, Offset, CharCount * static_cast<int32>(sizeof(UTF16CHAR)), OutTrap))
+		{
+			return false;
+		}
+		const UTF16CHAR* Src = reinterpret_cast<const UTF16CHAR*>(Mem.GetData() + Offset);
+		OutString.Reserve(CharCount);
+		for (int32 i = 0; i < CharCount; ++i)
+		{
+			OutString.AppendChar(static_cast<TCHAR>(Src[i]));
+		}
+		return true;
+	}
+
+	static bool WriteUtf16ToScratch(const TArrayView<uint8>& Mem, int32 Offset, int32 MaxChars, const FString& InString, int32& OutWrittenChars, FString& OutTrap)
+	{
+		const int32 Len = FMath::Min(InString.Len(), FMath::Max(0, MaxChars));
+		OutWrittenChars = Len;
+		if (Len == 0)
+		{
+			return true;
+		}
+		if (!ValidateScratchRange(Mem, Offset, Len * static_cast<int32>(sizeof(UTF16CHAR)), OutTrap))
+		{
+			return false;
+		}
+		UTF16CHAR* Dst = reinterpret_cast<UTF16CHAR*>(Mem.GetData() + Offset);
+		for (int32 i = 0; i < Len; ++i)
+		{
+			Dst[i] = static_cast<UTF16CHAR>(InString[i]);
+		}
+		return true;
+	}
+}
+
+struct FAvidScriptRuntimeHost::FLoadedModule
+{
+	FString ModuleId;
+	FString WasmSha256;
+	TSharedPtr<FAvidScriptWasmModule> CompiledModule;
+	TUniquePtr<FAvidScriptWasmInstance> ActiveInstance;
+	TArray<FName> RegisteredClassNames;
+};
+
+FAvidScriptRuntimeHost::FAvidScriptRuntimeHost() = default;
+
+FAvidScriptRuntimeHost::~FAvidScriptRuntimeHost()
+{
+	Shutdown();
+}
+
+FAvidScriptRuntimeHost& FAvidScriptRuntimeHost::Get()
+{
+	static FAvidScriptRuntimeHost Singleton;
+	return Singleton;
+}
+
+bool FAvidScriptRuntimeHost::Initialize(FString& OutError)
+{
+	OutError.Reset();
+	if (WasmEngine.IsValid())
+	{
+		return true;
+	}
+
+	FAvidScriptWasmEngineConfig Config;
+	Config.bEnableGc = true;
+	Config.bEnableExceptions = true;
+	Config.bEnableTailCall = true;
+	Config.bEnableEpochInterruption = true;
+	Config.bOptimizeForSpeed = false; // Fast Cranelift compile for Editor hot reload
+
+	WasmEngine = FAvidScriptWasmEngine::Create(Config, OutError);
+	return WasmEngine.IsValid();
+}
+
+UObject* FAvidScriptRuntimeHost::ResolveHandleChecked(int64 PackedHandle, FString& OutTrapMessage) const
+{
+	if (!IsInGameThread())
+	{
+		OutTrapMessage = TEXT("UE host FFI call rejected off Game Thread.");
+		return nullptr;
+	}
+	const FAvidScriptObjectHandle Handle = FAvidScriptObjectHandle::FromUInt64(static_cast<uint64>(PackedHandle));
+	FAvidScriptObjectHandleResult HandleRes;
+	UObject* Obj = ObjectRegistry.ResolveObject(Handle, HandleRes, false);
+	if (Obj == nullptr)
+	{
+		OutTrapMessage = HandleRes.ErrorMessage;
+		return nullptr;
+	}
+	return Obj;
+}
+
+FProperty* FAvidScriptRuntimeHost::ResolveScriptPropertyChecked(
+	int64 PackedHandle,
+	int32 PropIndex,
+	UObject*& OutObject,
+	FString& OutTrapMessage) const
+{
+	OutObject = ResolveHandleChecked(PackedHandle, OutTrapMessage);
+	if (OutObject == nullptr)
+	{
+		return nullptr;
+	}
+	const UAvidScriptDynamicClass* DynClass = Cast<UAvidScriptDynamicClass>(OutObject->GetClass());
+	if (DynClass == nullptr)
+	{
+		OutTrapMessage = TEXT("Target UObject is not an instance of UAvidScriptDynamicClass.");
+		return nullptr;
+	}
+	FProperty* Prop = DynClass->GetScriptPropertyByIndex(PropIndex);
+	if (Prop == nullptr)
+	{
+		OutTrapMessage = FString::Printf(TEXT("Script property index %d out of range on class '%s'."), PropIndex, *DynClass->GetName());
+		return nullptr;
+	}
+	return Prop;
+}
+
+void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>& OutImports)
+{
+	using K = EAvidScriptWasmValKind;
+
+	auto AddImport = [&](const TCHAR* Name, TArray<K> Params, TArray<K> Results, FAvidScriptWasmHostCallback Cb)
+	{
+		FAvidScriptWasmHostImport Imp;
+		Imp.ModuleName = TEXT("ue");
+		Imp.FunctionName = Name;
+		Imp.Params = MoveTemp(Params);
+		Imp.Results = MoveTemp(Results);
+		Imp.Callback = MoveTemp(Cb);
+		OutImports.Add(MoveTemp(Imp));
+	};
+
+	// --- O(1) Typed UPROPERTY Accessors ---
+	AddImport(TEXT("prop_get_i32"), { K::I64, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FIntProperty* IntProp = CastField<FIntProperty>(Prop))
+			{
+				Res[0] = FAvidScriptWasmValue::MakeI32(IntProp->GetPropertyValue_InContainer(Obj));
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected int32.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_set_i32"), { K::I64, K::I32, K::I32 }, {},
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FIntProperty* IntProp = CastField<FIntProperty>(Prop))
+			{
+				IntProp->SetPropertyValue_InContainer(Obj, Args[2].As.I32);
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected int32.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_get_i64"), { K::I64, K::I32 }, { K::I64 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FInt64Property* Int64Prop = CastField<FInt64Property>(Prop))
+			{
+				Res[0] = FAvidScriptWasmValue::MakeI64(Int64Prop->GetPropertyValue_InContainer(Obj));
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected int64.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_set_i64"), { K::I64, K::I32, K::I64 }, {},
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FInt64Property* Int64Prop = CastField<FInt64Property>(Prop))
+			{
+				Int64Prop->SetPropertyValue_InContainer(Obj, Args[2].As.I64);
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected int64.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_get_f32"), { K::I64, K::I32 }, { K::F32 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FFloatProperty* FloatProp = CastField<FFloatProperty>(Prop))
+			{
+				Res[0] = FAvidScriptWasmValue::MakeF32(FloatProp->GetPropertyValue_InContainer(Obj));
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected float.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_set_f32"), { K::I64, K::I32, K::F32 }, {},
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FFloatProperty* FloatProp = CastField<FFloatProperty>(Prop))
+			{
+				FloatProp->SetPropertyValue_InContainer(Obj, Args[2].As.F32);
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected float.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_get_f64"), { K::I64, K::I32 }, { K::F64 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FDoubleProperty* DoubleProp = CastField<FDoubleProperty>(Prop))
+			{
+				Res[0] = FAvidScriptWasmValue::MakeF64(DoubleProp->GetPropertyValue_InContainer(Obj));
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected double.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_set_f64"), { K::I64, K::I32, K::F64 }, {},
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FDoubleProperty* DoubleProp = CastField<FDoubleProperty>(Prop))
+			{
+				DoubleProp->SetPropertyValue_InContainer(Obj, Args[2].As.F64);
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected double.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_get_bool"), { K::I64, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Prop))
+			{
+				Res[0] = FAvidScriptWasmValue::MakeI32(BoolProp->GetPropertyValue_InContainer(Obj) ? 1 : 0);
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected bool.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_set_bool"), { K::I64, K::I32, K::I32 }, {},
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Prop))
+			{
+				BoolProp->SetPropertyValue_InContainer(Obj, Args[2].As.I32 != 0);
+				return true;
+			}
+			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected bool.");
+			return false;
+		});
+
+	AddImport(TEXT("prop_get_str"), { K::I64, K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			const FStrProperty* StrProp = CastField<FStrProperty>(Prop);
+			if (StrProp == nullptr)
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected FString.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for prop_get_str.");
+				return false;
+			}
+			const FString Val = StrProp->GetPropertyValue_InContainer(Obj);
+			int32 Written = 0;
+			if (!AvidScript2RuntimeHostInternal::WriteUtf16ToScratch(Mem, Args[2].As.I32, Args[3].As.I32, Val, Written, Trap))
+			{
+				return false;
+			}
+			Res[0] = FAvidScriptWasmValue::MakeI32(Written);
+			return true;
+		});
+
+	AddImport(TEXT("prop_set_str"), { K::I64, K::I32, K::I32, K::I32 }, {},
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			const FStrProperty* StrProp = CastField<FStrProperty>(Prop);
+			if (StrProp == nullptr)
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected FString.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for prop_set_str.");
+				return false;
+			}
+			FString Val;
+			if (!AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, Args[2].As.I32, Args[3].As.I32, Val, Trap))
+			{
+				return false;
+			}
+			StrProp->SetPropertyValue_InContainer(Obj, Val);
+			return true;
+		});
+
+	AddImport(TEXT("prop_get_vec3"), { K::I64, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			const FStructProperty* StructProp = CastField<FStructProperty>(Prop);
+			if (StructProp == nullptr || StructProp->Struct != TBaseStructure<FVector>::Get())
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected FVector.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Args[2].As.I32, 24, Trap))
+			{
+				return false;
+			}
+			const FVector* Vec = StructProp->ContainerPtrToValuePtr<FVector>(Obj);
+			double* Dst = reinterpret_cast<double*>(Mem.GetData() + Args[2].As.I32);
+			Dst[0] = Vec->X;
+			Dst[1] = Vec->Y;
+			Dst[2] = Vec->Z;
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
+
+	AddImport(TEXT("prop_set_vec3"), { K::I64, K::I32, K::I32 }, {},
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			const FStructProperty* StructProp = CastField<FStructProperty>(Prop);
+			if (StructProp == nullptr || StructProp->Struct != TBaseStructure<FVector>::Get())
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected FVector.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Args[2].As.I32, 24, Trap))
+			{
+				return false;
+			}
+			const double* Src = reinterpret_cast<const double*>(Mem.GetData() + Args[2].As.I32);
+			FVector* Vec = StructProp->ContainerPtrToValuePtr<FVector>(Obj);
+			Vec->X = Src[0];
+			Vec->Y = Src[1];
+			Vec->Z = Src[2];
+			return true;
+		});
+
+	AddImport(TEXT("prop_get_rot3"), { K::I64, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			const FStructProperty* StructProp = CastField<FStructProperty>(Prop);
+			if (StructProp == nullptr || StructProp->Struct != TBaseStructure<FRotator>::Get())
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected FRotator.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Args[2].As.I32, 24, Trap))
+			{
+				return false;
+			}
+			const FRotator* Rot = StructProp->ContainerPtrToValuePtr<FRotator>(Obj);
+			double* Dst = reinterpret_cast<double*>(Mem.GetData() + Args[2].As.I32);
+			Dst[0] = Rot->Pitch;
+			Dst[1] = Rot->Yaw;
+			Dst[2] = Rot->Roll;
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
+
+	AddImport(TEXT("prop_set_rot3"), { K::I64, K::I32, K::I32 }, {},
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UObject* Obj = nullptr;
+			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
+			const FStructProperty* StructProp = CastField<FStructProperty>(Prop);
+			if (StructProp == nullptr || StructProp->Struct != TBaseStructure<FRotator>::Get())
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected FRotator.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Args[2].As.I32, 24, Trap))
+			{
+				return false;
+			}
+			const double* Src = reinterpret_cast<const double*>(Mem.GetData() + Args[2].As.I32);
+			FRotator* Rot = StructProp->ContainerPtrToValuePtr<FRotator>(Obj);
+			Rot->Pitch = Src[0];
+			Rot->Yaw = Src[1];
+			Rot->Roll = Src[2];
+			return true;
+		});
+
+	// --- Native 64-bit LWC Actor Transform & Object Host Calls ---
+	AddImport(TEXT("actor_get_location"), { K::I64, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			AActor* Actor = Cast<AActor>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (Actor == nullptr)
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Handle does not resolve to an AActor.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Args[1].As.I32, 24, Trap))
+			{
+				return false;
+			}
+			const FVector Loc = Actor->GetActorLocation();
+			double* Dst = reinterpret_cast<double*>(Mem.GetData() + Args[1].As.I32);
+			Dst[0] = Loc.X;
+			Dst[1] = Loc.Y;
+			Dst[2] = Loc.Z;
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
+
+	AddImport(TEXT("actor_set_location"), { K::I64, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			AActor* Actor = Cast<AActor>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (Actor == nullptr)
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Handle does not resolve to an AActor.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Args[1].As.I32, 24, Trap))
+			{
+				return false;
+			}
+			const double* Src = reinterpret_cast<const double*>(Mem.GetData() + Args[1].As.I32);
+			const bool bMoved = Actor->SetActorLocation(FVector(Src[0], Src[1], Src[2]));
+			Res[0] = FAvidScriptWasmValue::MakeI32(bMoved ? 1 : 0);
+			return true;
+		});
+
+	AddImport(TEXT("actor_get_rotation"), { K::I64, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			AActor* Actor = Cast<AActor>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (Actor == nullptr)
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Handle does not resolve to an AActor.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Args[1].As.I32, 24, Trap))
+			{
+				return false;
+			}
+			const FRotator Rot = Actor->GetActorRotation();
+			double* Dst = reinterpret_cast<double*>(Mem.GetData() + Args[1].As.I32);
+			Dst[0] = Rot.Pitch;
+			Dst[1] = Rot.Yaw;
+			Dst[2] = Rot.Roll;
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
+
+	AddImport(TEXT("actor_set_rotation"), { K::I64, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			AActor* Actor = Cast<AActor>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (Actor == nullptr)
+			{
+				if (Trap.IsEmpty()) Trap = TEXT("Handle does not resolve to an AActor.");
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Args[1].As.I32, 24, Trap))
+			{
+				return false;
+			}
+			const double* Src = reinterpret_cast<const double*>(Mem.GetData() + Args[1].As.I32);
+			const bool bRotated = Actor->SetActorRotation(FRotator(Src[0], Src[1], Src[2]));
+			Res[0] = FAvidScriptWasmValue::MakeI32(bRotated ? 1 : 0);
+			return true;
+		});
+
+	AddImport(TEXT("object_get_name"), { K::I64, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UObject* Obj = ResolveHandleChecked(Args[0].As.I64, Trap);
+			if (Obj == nullptr)
+			{
+				return false;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for object_get_name.");
+				return false;
+			}
+			int32 Written = 0;
+			if (!AvidScript2RuntimeHostInternal::WriteUtf16ToScratch(Mem, Args[1].As.I32, Args[2].As.I32, Obj->GetName(), Written, Trap))
+			{
+				return false;
+			}
+			Res[0] = FAvidScriptWasmValue::MakeI32(Written);
+			return true;
+		});
+
+	AddImport(TEXT("log_info"), { K::I32, K::I32 }, {},
+		[](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for log_info.");
+				return false;
+			}
+			FString Msg;
+			if (!AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, Args[0].As.I32, Args[1].As.I32, Msg, Trap))
+			{
+				return false;
+			}
+			UE_LOG(LogAvidScript2Runtime, Log, TEXT("[Guest] %s"), *Msg);
+			return true;
+		});
+}
+
+void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
+	UAvidScriptDynamicClass* DynClass,
+	const FAvidScriptDynamicClassSpec& Spec,
+	const TSharedRef<FLoadedModule>& LoadedMod)
+{
+	const TWeakPtr<FLoadedModule> WeakMod = LoadedMod;
+
+	for (const FAvidScriptDynamicFunctionSpec& FuncSpec : Spec.Functions)
+	{
+		const FString ExportName = FuncSpec.ExportName;
+		const FString ReturnType = AvidScript2RuntimeHostInternal::NormalizeScalarToken(FuncSpec.ReturnType);
+		const bool bIsStatic = FuncSpec.bIsStatic;
+
+		TArray<FString> ParamTypes;
+		ParamTypes.Reserve(FuncSpec.Parameters.Num());
+		for (const FAvidScriptDynamicParameterSpec& P : FuncSpec.Parameters)
+		{
+			ParamTypes.Add(AvidScript2RuntimeHostInternal::NormalizeScalarToken(P.TypeName));
+		}
+
+		DynClass->RegisterFunctionHandler(
+			FuncSpec.Name,
+			[this, WeakMod, ExportName, ReturnType, bIsStatic, ParamTypes](UObject* Context, FFrame& Stack, RESULT_DECL)
+			{
+				// Step 1: Read all incoming UE parameters from FFrame& Stack before P_FINISH
+				TArray<FAvidScriptWasmValue, TInlineAllocator<8>> WasmArgs;
+				TArray<FString, TInlineAllocator<4>> PendingStringParams;
+				TArray<FVector, TInlineAllocator<4>> PendingVectorParams;
+				TArray<FRotator, TInlineAllocator<4>> PendingRotatorParams;
+				TArray<TPair<int32, int32>, TInlineAllocator<4>> ScratchBindings; // (argIndex, kind: 1=str, 2=vec, 3=rot)
+
+				if (!bIsStatic)
+				{
+					FAvidScriptObjectHandleResult HandleRes;
+					const FAvidScriptObjectHandle Handle = ObjectRegistry.RegisterObject(Context, HandleRes, false);
+					WasmArgs.Add(FAvidScriptWasmValue::MakeI64(static_cast<int64>(Handle.ToUInt64())));
+				}
+
+				for (int32 pi = 0; pi < ParamTypes.Num(); ++pi)
+				{
+					const FString& PT = ParamTypes[pi];
+					if (PT == TEXT("int"))
+					{
+						int32 Val = 0;
+						Stack.StepCompiledIn<FIntProperty>(&Val);
+						WasmArgs.Add(FAvidScriptWasmValue::MakeI32(Val));
+					}
+					else if (PT == TEXT("long"))
+					{
+						int64 Val = 0;
+						Stack.StepCompiledIn<FInt64Property>(&Val);
+						WasmArgs.Add(FAvidScriptWasmValue::MakeI64(Val));
+					}
+					else if (PT == TEXT("float"))
+					{
+						float Val = 0.0f;
+						Stack.StepCompiledIn<FFloatProperty>(&Val);
+						WasmArgs.Add(FAvidScriptWasmValue::MakeF32(Val));
+					}
+					else if (PT == TEXT("double"))
+					{
+						double Val = 0.0;
+						Stack.StepCompiledIn<FDoubleProperty>(&Val);
+						WasmArgs.Add(FAvidScriptWasmValue::MakeF64(Val));
+					}
+					else if (PT == TEXT("bool"))
+					{
+						bool Val = false;
+						Stack.StepCompiledIn<FBoolProperty>(&Val);
+						WasmArgs.Add(FAvidScriptWasmValue::MakeI32(Val ? 1 : 0));
+					}
+					else if (PT == TEXT("string"))
+					{
+						FString Val;
+						Stack.StepCompiledIn<FStrProperty>(&Val);
+						const int32 SlotOffset = AvidScript2RuntimeHostInternal::ScratchInboundParamsOffset + pi * AvidScript2RuntimeHostInternal::ScratchInboundParamStride;
+						PendingStringParams.Add(MoveTemp(Val));
+						ScratchBindings.Add(TPair<int32, int32>(SlotOffset, 1));
+						WasmArgs.Add(FAvidScriptWasmValue::MakeI32(SlotOffset));
+					}
+					else if (PT == TEXT("FVector"))
+					{
+						FVector Val = FVector::ZeroVector;
+						Stack.StepCompiledIn<FStructProperty>(&Val);
+						const int32 SlotOffset = AvidScript2RuntimeHostInternal::ScratchInboundParamsOffset + pi * AvidScript2RuntimeHostInternal::ScratchInboundParamStride;
+						PendingVectorParams.Add(Val);
+						ScratchBindings.Add(TPair<int32, int32>(SlotOffset, 2));
+						WasmArgs.Add(FAvidScriptWasmValue::MakeI32(SlotOffset));
+					}
+					else if (PT == TEXT("FRotator"))
+					{
+						FRotator Val = FRotator::ZeroRotator;
+						Stack.StepCompiledIn<FStructProperty>(&Val);
+						const int32 SlotOffset = AvidScript2RuntimeHostInternal::ScratchInboundParamsOffset + pi * AvidScript2RuntimeHostInternal::ScratchInboundParamStride;
+						PendingRotatorParams.Add(Val);
+						ScratchBindings.Add(TPair<int32, int32>(SlotOffset, 3));
+						WasmArgs.Add(FAvidScriptWasmValue::MakeI32(SlotOffset));
+					}
+					else
+					{
+						UObject* ObjParam = nullptr;
+						Stack.StepCompiledIn<FObjectProperty>(&ObjParam);
+						FAvidScriptObjectHandleResult ParamHandleRes;
+						const FAvidScriptObjectHandle ParamHandle = ObjParam != nullptr
+							? ObjectRegistry.RegisterObject(ObjParam, ParamHandleRes, false)
+							: FAvidScriptObjectHandle();
+						WasmArgs.Add(FAvidScriptWasmValue::MakeI64(static_cast<int64>(ParamHandle.ToUInt64())));
+					}
+				}
+
+				P_FINISH;
+
+				// Step 2: Resolve live WasmGC module instance
+				TSharedPtr<FLoadedModule> Mod = WeakMod.Pin();
+				if (!Mod.IsValid() || !Mod->ActiveInstance.IsValid())
+				{
+					LastRuntimeError = FString::Printf(TEXT("AvidScript module for '%s' is not loaded."), *ExportName);
+					UE_LOG(LogAvidScript2Runtime, Error, TEXT("%s"), *LastRuntimeError);
+					return;
+				}
+
+				// Step 3: Populate scratch memory for any string / FVector / FRotator parameters
+				if (ScratchBindings.Num() > 0)
+				{
+					TArrayView<uint8> Mem;
+					if (!Mod->ActiveInstance->GetLinearMemory(Mem))
+					{
+						LastRuntimeError = FString::Printf(TEXT("Export '%s' requires linear scratch memory."), *ExportName);
+						UE_LOG(LogAvidScript2Runtime, Error, TEXT("%s"), *LastRuntimeError);
+						return;
+					}
+					int32 StrIdx = 0, VecIdx = 0, RotIdx = 0;
+					FString ScratchErr;
+					for (const TPair<int32, int32>& Binding : ScratchBindings)
+					{
+						const int32 Off = Binding.Key;
+						if (Binding.Value == 1)
+						{
+							const FString& S = PendingStringParams[StrIdx++];
+							int32 Written = 0;
+							if (!AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Off, 4, ScratchErr)
+								|| !AvidScript2RuntimeHostInternal::WriteUtf16ToScratch(Mem, Off + 4, (AvidScript2RuntimeHostInternal::ScratchInboundParamStride - 4) / 2, S, Written, ScratchErr))
+							{
+								LastRuntimeError = ScratchErr;
+								UE_LOG(LogAvidScript2Runtime, Error, TEXT("%s"), *LastRuntimeError);
+								return;
+							}
+							*reinterpret_cast<int32*>(Mem.GetData() + Off) = Written;
+						}
+						else if (Binding.Value == 2)
+						{
+							const FVector& V = PendingVectorParams[VecIdx++];
+							if (!AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Off, 24, ScratchErr))
+							{
+								LastRuntimeError = ScratchErr;
+								return;
+							}
+							double* Dst = reinterpret_cast<double*>(Mem.GetData() + Off);
+							Dst[0] = V.X; Dst[1] = V.Y; Dst[2] = V.Z;
+						}
+						else if (Binding.Value == 3)
+						{
+							const FRotator& R = PendingRotatorParams[RotIdx++];
+							if (!AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Off, 24, ScratchErr))
+							{
+								LastRuntimeError = ScratchErr;
+								return;
+							}
+							double* Dst = reinterpret_cast<double*>(Mem.GetData() + Off);
+							Dst[0] = R.Pitch; Dst[1] = R.Yaw; Dst[2] = R.Roll;
+						}
+					}
+				}
+
+				// Step 4: Execute inside Wasmtime v45 sandbox (never crashes UE Editor on guest trap!)
+				Mod->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
+				TArray<FAvidScriptWasmValue> Results;
+				FString CallError;
+				if (!Mod->ActiveInstance->CallExport(ExportName, WasmArgs, Results, CallError))
+				{
+					LastRuntimeError = FString::Printf(TEXT("Guest trap in '%s': %s"), *ExportName, *CallError);
+					UE_LOG(LogAvidScript2Runtime, Error, TEXT("%s"), *LastRuntimeError);
+					return;
+				}
+
+				// Step 5: Write return value back into UE RESULT_PARAM
+				if (RESULT_PARAM == nullptr || ReturnType == TEXT("void") || ReturnType.IsEmpty())
+				{
+					return;
+				}
+
+				if (ReturnType == TEXT("int") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::I32)
+				{
+					*static_cast<int32*>(RESULT_PARAM) = Results[0].As.I32;
+				}
+				else if (ReturnType == TEXT("long") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::I64)
+				{
+					*static_cast<int64*>(RESULT_PARAM) = Results[0].As.I64;
+				}
+				else if (ReturnType == TEXT("float") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::F32)
+				{
+					*static_cast<float*>(RESULT_PARAM) = Results[0].As.F32;
+				}
+				else if (ReturnType == TEXT("double") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::F64)
+				{
+					*static_cast<double*>(RESULT_PARAM) = Results[0].As.F64;
+				}
+				else if (ReturnType == TEXT("bool") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::I32)
+				{
+					*static_cast<bool*>(RESULT_PARAM) = (Results[0].As.I32 != 0);
+				}
+				else if (ReturnType == TEXT("string") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::I32)
+				{
+					TArrayView<uint8> Mem;
+					FString OutStr, ReadErr;
+					if (Mod->ActiveInstance->GetLinearMemory(Mem)
+						&& AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, AvidScript2RuntimeHostInternal::ScratchOutboundReturnOffset, Results[0].As.I32, OutStr, ReadErr))
+					{
+						*static_cast<FString*>(RESULT_PARAM) = MoveTemp(OutStr);
+					}
+				}
+				else if (ReturnType == TEXT("FVector"))
+				{
+					TArrayView<uint8> Mem;
+					FString ReadErr;
+					if (Mod->ActiveInstance->GetLinearMemory(Mem)
+						&& AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, AvidScript2RuntimeHostInternal::ScratchOutboundReturnOffset, 24, ReadErr))
+					{
+						const double* Src = reinterpret_cast<const double*>(Mem.GetData() + AvidScript2RuntimeHostInternal::ScratchOutboundReturnOffset);
+						*static_cast<FVector*>(RESULT_PARAM) = FVector(Src[0], Src[1], Src[2]);
+					}
+				}
+				else if (ReturnType == TEXT("FRotator"))
+				{
+					TArrayView<uint8> Mem;
+					FString ReadErr;
+					if (Mod->ActiveInstance->GetLinearMemory(Mem)
+						&& AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, AvidScript2RuntimeHostInternal::ScratchOutboundReturnOffset, 24, ReadErr))
+					{
+						const double* Src = reinterpret_cast<const double*>(Mem.GetData() + AvidScript2RuntimeHostInternal::ScratchOutboundReturnOffset);
+						*static_cast<FRotator*>(RESULT_PARAM) = FRotator(Src[0], Src[1], Src[2]);
+					}
+				}
+			});
+	}
+}
+
+bool FAvidScriptRuntimeHost::LoadOrReloadModule(
+	const FString& ModuleId,
+	TConstArrayView<uint8> WasmBytes,
+	FAvidScriptModuleReloadResult& OutResult,
+	FString& OutError)
+{
+	OutResult = FAvidScriptModuleReloadResult();
+	OutResult.ModuleId = ModuleId;
+	OutError.Reset();
+
+	const double StartTime = FPlatformTime::Seconds();
+	if (!Initialize(OutError))
+	{
+		return false;
+	}
+
+	// Phase 1 (Transactional Candidate Preparation — live state untouched on failure!)
+	TSharedPtr<FAvidScriptWasmModule> CandidateModule = WasmEngine->CompileModule(WasmBytes, OutError);
+	if (!CandidateModule.IsValid())
+	{
+		return false;
+	}
+
+	TArray<FAvidScriptDynamicClassSpec> ClassSpecs;
+	FString MetadataJson;
+	if (FAvidScriptWasmEngine::ExtractCustomSectionUtf8(WasmBytes, TEXT("avidscript2.dynamic_types"), MetadataJson))
+	{
+		if (!FAvidScriptDynamicTypeRegistry::ParseMetadataJson(MetadataJson, ClassSpecs, OutError))
+		{
+			return false;
+		}
+	}
+
+	TArray<FAvidScriptWasmHostImport> HostImports;
+	BuildHostImports(HostImports);
+	TUniquePtr<FAvidScriptWasmInstance> CandidateInstance = FAvidScriptWasmInstance::Instantiate(
+		CandidateModule.ToSharedRef(),
+		HostImports,
+		DefaultEpochDeadline,
+		OutError);
+	if (!CandidateInstance.IsValid())
+	{
+		return false;
+	}
+
+	// Verify all declared dynamic UFunction exports exist in candidate WASM before committing!
+	for (const FAvidScriptDynamicClassSpec& Spec : ClassSpecs)
+	{
+		for (const FAvidScriptDynamicFunctionSpec& Func : Spec.Functions)
+		{
+			if (!CandidateInstance->HasExport(Func.ExportName))
+			{
+				OutError = FString::Printf(
+					TEXT("Candidate WASM module '%s' is missing required UFunction export '%s'."),
+					*ModuleId,
+					*Func.ExportName);
+				return false;
+			}
+		}
+	}
+
+	// Phase 2 (Atomic Commit): Swap active WasmGC instance and register/reinstance dynamic UClasses
+	TSharedPtr<FLoadedModule> Slot;
+	if (TSharedPtr<FLoadedModule>* Existing = LoadedModules.Find(ModuleId))
+	{
+		Slot = *Existing;
+	}
+	else
+	{
+		Slot = MakeShared<FLoadedModule>();
+		Slot->ModuleId = ModuleId;
+		LoadedModules.Add(ModuleId, Slot);
+	}
+
+	Slot->WasmSha256 = FAvidScriptHash::Sha256Hex(WasmBytes);
+	Slot->CompiledModule = CandidateModule;
+	Slot->ActiveInstance = MoveTemp(CandidateInstance);
+	Slot->RegisteredClassNames.Reset();
+
+	FAvidScriptDynamicTypeRegistry& TypeRegistry = FAvidScriptDynamicTypeRegistry::Get();
+	for (const FAvidScriptDynamicClassSpec& Spec : ClassSpecs)
+	{
+		bool bStructuralChange = false;
+		UAvidScriptDynamicClass* DynClass = TypeRegistry.RegisterOrUpdateClass(Spec, bStructuralChange, OutError);
+		if (DynClass == nullptr)
+		{
+			return false;
+		}
+		BindDynamicClassFunctions(DynClass, Spec, Slot.ToSharedRef());
+		Slot->RegisteredClassNames.Add(Spec.ClassName);
+		OutResult.RegisteredClasses.Add(Spec.ClassName);
+		if (bStructuralChange)
+		{
+			OutResult.bAnyStructuralChange = true;
+			OutResult.StructurallyReloadedClasses.Add(Spec.ClassName);
+		}
+	}
+
+	OutResult.bSucceeded = true;
+	OutResult.WasmSha256 = Slot->WasmSha256;
+	OutResult.LoadAndInstantiateMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
+	return true;
+}
+
+bool FAvidScriptRuntimeHost::PumpAsyncTicks(const FString& ModuleId, int32& OutCompletedCount, FString& OutError)
+{
+	OutCompletedCount = 0;
+	OutError.Reset();
+	TSharedPtr<FLoadedModule>* Found = LoadedModules.Find(ModuleId);
+	if (Found == nullptr || !Found->IsValid() || !(*Found)->ActiveInstance.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Module '%s' is not loaded."), *ModuleId);
+		return false;
+	}
+	if (!(*Found)->ActiveInstance->HasExport(TEXT("__avid_pump_tick")))
+	{
+		return true;
+	}
+	(*Found)->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
+	return (*Found)->ActiveInstance->CallExportI32(TEXT("__avid_pump_tick"), {}, OutCompletedCount, OutError);
+}
+
+bool FAvidScriptRuntimeHost::UnloadModule(const FString& ModuleId)
+{
+	TSharedPtr<FLoadedModule> Removed;
+	if (!LoadedModules.RemoveAndCopyValue(ModuleId, Removed))
+	{
+		return false;
+	}
+	if (Removed.IsValid())
+	{
+		FAvidScriptDynamicTypeRegistry& TypeRegistry = FAvidScriptDynamicTypeRegistry::Get();
+		for (const FName ClassName : Removed->RegisteredClassNames)
+		{
+			TypeRegistry.UnregisterClass(ClassName);
+		}
+		Removed->ActiveInstance.Reset();
+		Removed->CompiledModule.Reset();
+	}
+	return true;
+}
+
+void FAvidScriptRuntimeHost::Shutdown()
+{
+	TArray<FString> ModuleIds;
+	LoadedModules.GetKeys(ModuleIds);
+	for (const FString& Id : ModuleIds)
+	{
+		UnloadModule(Id);
+	}
+	ObjectRegistry.Reset();
+	WasmEngine.Reset();
+}

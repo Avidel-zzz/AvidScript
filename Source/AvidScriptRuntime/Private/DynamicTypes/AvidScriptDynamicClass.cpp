@@ -251,6 +251,7 @@ bool FAvidScriptDynamicTypeRegistry::ParseMetadataJson(
 				FuncSpec.Name = FName(*FuncName);
 				AvidScriptDynamicTypesInternal::ReadOptionalStringField(FuncObj, TEXT("export_name"), FuncSpec.ExportName);
 				AvidScriptDynamicTypesInternal::ReadOptionalStringField(FuncObj, TEXT("return_type"), FuncSpec.ReturnType);
+				AvidScriptDynamicTypesInternal::ReadOptionalBoolField(FuncObj, TEXT("is_static"), FuncSpec.bIsStatic);
 				AvidScriptDynamicTypesInternal::ReadOptionalBoolField(FuncObj, TEXT("blueprint_callable"), FuncSpec.bBlueprintCallable);
 				AvidScriptDynamicTypesInternal::ReadOptionalBoolField(FuncObj, TEXT("blueprint_pure"), FuncSpec.bBlueprintPure);
 				AvidScriptDynamicTypesInternal::ReadOptionalBoolField(FuncObj, TEXT("blueprint_native_event"), FuncSpec.bBlueprintNativeEvent);
@@ -422,6 +423,7 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 #endif
 
 	// Add UPROPERTYs in reverse so ChildProperties linked list preserves declaration order
+	NewClass->OrderedScriptProperties.SetNumZeroed(Spec.Properties.Num());
 	for (int32 i = Spec.Properties.Num() - 1; i >= 0; --i)
 	{
 		const FAvidScriptDynamicPropertySpec& PropSpec = Spec.Properties[i];
@@ -430,6 +432,7 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 		{
 			return nullptr;
 		}
+		NewClass->OrderedScriptProperties[i] = NewProp;
 
 		EPropertyFlags Flags = CPF_None;
 		if (PropSpec.bEditAnywhere) Flags |= CPF_Edit;

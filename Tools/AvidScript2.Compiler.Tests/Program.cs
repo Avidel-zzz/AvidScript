@@ -417,6 +417,76 @@ public static class Program
         AssertTrue("WASM size < 64 KiB", asyncCompile.WasmSizeBytes < 65536, $"got {asyncCompile.WasmSizeBytes}");
         AssertTrue("Warm compile median < 300 ms", medianMs < 300.0, $"got {medianMs:F2} ms");
 
+        // ------------------------------------------------------------------
+        // Suite 8: UeScratch 64-bit LWC FVector / UTF-16 String + Auto [UClass] Glue
+        // ------------------------------------------------------------------
+        const string scratchSrc = """
+            using AvidScript;
+            public static class ScratchSuite
+            {
+                [AvidExport("scratch_vec_roundtrip")]
+                public static int VecRoundtrip()
+                {
+                    var v = new FVector(123456.75, -98765.25, 42.5);
+                    UeScratch.WriteVector(64, v);
+                    var r = UeScratch.ReadVector(64);
+                    return (r.X == 123456.75 && r.Y == -98765.25 && r.Z == 42.5) ? 1 : 0;
+                }
+
+                [AvidExport("scratch_str_roundtrip")]
+                public static int StrRoundtrip()
+                {
+                    int len = UeScratch.WriteStringUtf16(256, "AvidScript2_UE58");
+                    string back = UeScratch.ReadStringUtf16(256, len);
+                    return (len == 16 && back == "AvidScript2_UE58") ? 1 : 0;
+                }
+            }
+            """;
+        RunDualVmSuite(compiler, "8a. UeScratch Linear Memory (64-bit LWC + UTF-16)", scratchSrc, new[]
+        {
+            ("scratch_vec_roundtrip", Array.Empty<int>(), 1),
+            ("scratch_str_roundtrip", Array.Empty<int>(), 1),
+        });
+
+        const string oopActorSrc = """
+            using AvidScript;
+
+            [UClass(Blueprintable = true, BlueprintType = true)]
+            public class AHeroWeaponActor : AvidActor
+            {
+                [UProperty(EditAnywhere = true, BlueprintReadWrite = true, Category = "Combat")]
+                public float Damage { get; set; }
+
+                [UProperty(EditAnywhere = true, BlueprintReadWrite = true, Category = "Combat")]
+                public double CritScale { get; set; }
+
+                [UFunction(BlueprintCallable = true, Category = "Combat")]
+                public double ComputeHitDamage(int combo)
+                {
+                    return (double)Damage * CritScale * combo;
+                }
+
+                [UFunction(BlueprintCallable = true, Category = "Movement")]
+                public void MoveUp(double deltaZ)
+                {
+                    FVector loc = GetActorLocation();
+                    SetActorLocation(new FVector(loc.X, loc.Y, loc.Z + deltaZ));
+                }
+            }
+            """;
+        var oopCompile = compiler.Compile(oopActorSrc, "AHeroWeaponActor.cs");
+        AssertTrue("8b. OOP [UClass] auto-glue compile succeeds", oopCompile.Success,
+            string.Join("; ", oopCompile.Diagnostics.Select(d => $"{d.Id}:{d.Message}")));
+        AssertTrue("8b. Emits AHeroWeaponActor_ComputeHitDamage export", oopCompile.Exports.Contains("AHeroWeaponActor_ComputeHitDamage"));
+        AssertTrue("8b. Emits AHeroWeaponActor_MoveUp export", oopCompile.Exports.Contains("AHeroWeaponActor_MoveUp"));
+        AssertTrue("8b. Emits __avid_unbind_actor export", oopCompile.Exports.Contains("__avid_unbind_actor"));
+        AssertTrue("8b. Emits __avid_pump_tick export", oopCompile.Exports.Contains("__avid_pump_tick"));
+        AssertEqual("8b. OOP class metadata count", 1, oopCompile.DynamicUeClasses.Count);
+        AssertEqual("8b. OOP property count", 2, oopCompile.DynamicUeClasses[0].Properties.Count);
+        AssertEqual("8b. OOP function count", 2, oopCompile.DynamicUeClasses[0].Functions.Count);
+        AssertTrue("8b. OOP func marked non-static", !oopCompile.DynamicUeClasses[0].Functions[0].IsStatic);
+        Console.WriteLine($"  [PASS] 8b. OOP [UClass] Auto-Glue | {oopCompile.WasmSizeBytes:N0} B | compile {oopCompile.TotalMs:F1}ms");
+
         Console.WriteLine($"AvidScript2.Compiler tests: {_passed}/{_total} passed");
         return 0;
     }
