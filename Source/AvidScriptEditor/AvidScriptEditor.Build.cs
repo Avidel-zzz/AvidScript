@@ -20,27 +20,16 @@ public class AvidScriptEditor : ModuleRules
 		PrivateDependencyModuleNames.AddRange(
 			new[]
 			{
-				"AssetRegistry",
-				"AvidScriptBindings",
 				"AvidScriptVM",
 				"BlueprintGraph",
 				"DirectoryWatcher",
-				"InputCore",
-				"Projects",
 				"Json",
 				"Kismet",
-				"UnrealEd",
-				"UMG",
-				"UMGEditor",
-				"ToolMenus",
-				"TraceLog",
+				"Projects",
 				"Slate",
 				"SlateCore",
-				"LevelEditor",
-				"MessageLog"
+				"UnrealEd"
 			}
 		);
-
-		AddEngineThirdPartyPrivateStaticDependencies(Target, "OpenSSL");
 	}
 }

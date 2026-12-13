@@ -1,10 +1,13 @@
 #include "AvidScriptVMModule.h"
 
-#include "AvidScriptVmBackend.h"
 #include "Modules/ModuleManager.h"
 
-IAvidScriptVmGuestMemory::IAvidScriptVmGuestMemory() = default;
+void FAvidScriptVMModule::StartupModule()
+{
+}
 
-IAvidScriptVmGuestMemory::~IAvidScriptVmGuestMemory() = default;
+void FAvidScriptVMModule::ShutdownModule()
+{
+}
 
 IMPLEMENT_MODULE(FAvidScriptVMModule, AvidScriptVM)

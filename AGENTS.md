@@ -43,10 +43,10 @@ $env:DOTNET_GENERATE_ASPNET_CERTIFICATE = '0'
 
 ## 架构方向与模块导航
 
-AvidScript 正从 1.x（实验性自研 C# 子集前端）向 **AvidScript 2.0** 演进：以**纯插件零引擎魔改、WASM 沙箱安全与事务回滚、标准 C# 完整语义（CIL→WASM）、运行时动态 `UClass` 结构热重载、亚秒级编译体验与 AI-Native 闭环**为核心目标，全面对标并超越 Puerts 与 Unreal AngelScript。
+本仓库当前为 **AvidScript 2.0** 纯净主线（历史 1.x Phase 1–66 代码已完整归档于 Git Tag `archive/v1-final`）：以**纯插件零引擎魔改、Wasmtime v45 原生 WasmGC/Exceptions 沙箱、标准 C# 完整语义（CIL→WasmGC）、运行时动态 `UClass` 结构热重载、亚秒级编译体验与 AI-Native 闭环**为核心目标，全面对标并超越 Puerts 与 Unreal AngelScript。
 
 - **AvidScript 2.0 核心架构 RFC**：[Docs/AvidScript2/RFC-001_AvidScript_2_0_Architecture.md](Docs/AvidScript2/RFC-001_AvidScript_2_0_Architecture.md)
-- **历史 1.x 领域架构边界**：[Docs/Architecture/Domains/](Docs/Architecture/Domains/)（`bindings.md`、`csharp-frontend.md`、`guest-ir.md`、`runtime.md`、`vm-backends.md`、`performance.md`）
+- **核心模块**：`Source/AvidScriptCore`（基础件）→ `Source/AvidScriptVM`（Wasmtime v45 隔离层）→ `Source/AvidScriptRuntime`（动态 `UClass` + 安全句柄表）→ `Source/AvidScriptEditor`（Reinstancer 热重载与编辑器工具）；`Tools/AvidScript2.Compiler`（标准 CIL→WasmGC 内存编译器）。
 
 ### 不可妥协的系统底线
 

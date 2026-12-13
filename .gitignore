@@ -58,10 +58,6 @@ artifacts/
 coverage/
 .nuget/
 .codex-dotnet/
-.agent-harness.local.json
-AgentHarness/reports/
-Benchmarks/PuertsComparison/.cache/
-Benchmarks/PuertsComparison/Results/
 *.coverage
 *.coveragexml
 *.trx
@@ -71,13 +67,11 @@ Benchmarks/PuertsComparison/Results/
 Thumbs.db
 Desktop.ini
 
-# Sandboxed NuGet first-use marker
+# Sandboxed NuGet / PowerShell caches
 **/NuGet/Migrations/
-
-# PowerShell module analysis cache
 Microsoft/
 
-# CMake byproducts for ThirdParty runtime experiments
+# CMake byproducts
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
@@ -89,17 +83,9 @@ Source/ThirdParty/**/build/
 Source/ThirdParty/**/out/
 Source/ThirdParty/**/.cmake/
 
-# Keep source, metadata, samples, and intentional runtime artifacts tracked.
+# Keep source and metadata tracked; Wasmtime installed binaries are local managed artifacts
 !.gitignore
 !AGENTS.md
 !AvidScript.uplugin
 !Source/
 Source/ThirdParty/Wasmtime/installed/
-
-# Project-specific script UHT shells are regenerated from semantic artifacts.
-Source/AvidScriptGenerated/AvidScriptGeneratedManifest.json
-Source/AvidScriptGenerated/AvidScriptGeneratedPackage.json
-Source/AvidScriptGenerated/Public/AvidScriptGeneratedTypes.h
-Source/AvidScriptGenerated/Private/AvidScriptGeneratedTypes.cpp
-Content/AvidScriptGenerated/
-

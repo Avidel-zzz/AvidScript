@@ -1,22 +1,17 @@
 {
   "FileVersion": 3,
-  "Version": 1,
-  "VersionName": "0.1.0",
+  "Version": 2,
+  "VersionName": "2.0.0-dev",
   "FriendlyName": "AvidScript",
-  "Description": "AvidScript experimental UE scripting runtime plugin.",
+  "Description": "AvidScript 2.0: pure-plugin WasmGC/Wasmtime C# scripting runtime with dynamic UClass structural hot reload and AI-native tooling.",
   "Category": "Scripting",
   "CreatedBy": "Avid",
-  "CanContainContent": true,
+  "CanContainContent": false,
   "IsBetaVersion": true,
   "EnabledByDefault": true,
   "Modules": [
     {
       "Name": "AvidScriptCore",
-      "Type": "Runtime",
-      "LoadingPhase": "Default"
-    },
-    {
-      "Name": "AvidScriptBindings",
       "Type": "Runtime",
       "LoadingPhase": "Default"
     },
@@ -27,11 +22,6 @@
     },
     {
       "Name": "AvidScriptRuntime",
-      "Type": "Runtime",
-      "LoadingPhase": "Default"
-    },
-    {
-      "Name": "AvidScriptGenerated",
       "Type": "Runtime",
       "LoadingPhase": "Default"
     },

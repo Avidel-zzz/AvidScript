@@ -1,7 +1,10 @@
 #pragma once
 
-#include "Modules/ModuleManager.h"
+#include "Modules/ModuleInterface.h"
 
-class FAvidScriptVMModule final : public IModuleInterface
+class AVIDSCRIPTVM_API FAvidScriptVMModule : public IModuleInterface
 {
+public:
+	virtual void StartupModule() override;
+	virtual void ShutdownModule() override;
 };
