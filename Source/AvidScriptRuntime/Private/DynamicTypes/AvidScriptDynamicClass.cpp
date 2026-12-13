@@ -214,6 +214,9 @@ bool FAvidScriptDynamicTypeRegistry::ParseMetadataJson(
 		AvidScriptDynamicTypesInternal::ReadOptionalStringField(ClassObj, TEXT("base_class"), Spec.BaseClassName);
 		AvidScriptDynamicTypesInternal::ReadOptionalBoolField(ClassObj, TEXT("blueprintable"), Spec.bBlueprintable);
 		AvidScriptDynamicTypesInternal::ReadOptionalBoolField(ClassObj, TEXT("blueprint_type"), Spec.bBlueprintType);
+		AvidScriptDynamicTypesInternal::ReadOptionalBoolField(ClassObj, TEXT("has_begin_play"), Spec.bHasBeginPlay);
+		AvidScriptDynamicTypesInternal::ReadOptionalBoolField(ClassObj, TEXT("has_tick"), Spec.bHasTick);
+		AvidScriptDynamicTypesInternal::ReadOptionalBoolField(ClassObj, TEXT("has_end_play"), Spec.bHasEndPlay);
 
 		const TArray<TSharedPtr<FJsonValue>>* PropsArray = nullptr;
 		if (ClassObj->TryGetArrayField(TEXT("properties"), PropsArray) && PropsArray != nullptr)
@@ -416,6 +419,9 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 
 	NewClass->StructuralGeneration = Generation;
 	NewClass->StructuralSignature = Signature;
+	NewClass->bHasScriptBeginPlay = Spec.bHasBeginPlay;
+	NewClass->bHasScriptTick = Spec.bHasTick;
+	NewClass->bHasScriptEndPlay = Spec.bHasEndPlay;
 	NewClass->SetSuperStruct(SuperClass);
 	NewClass->ClassConstructor = SuperClass->ClassConstructor;
 	NewClass->ClassVTableHelperCtorCaller = SuperClass->ClassVTableHelperCtorCaller;
@@ -554,6 +560,9 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::RegisterOrUpdateClass(
 	if (OldClass != nullptr && OldClass->StructuralSignature == NewSig)
 	{
 		// Body-only hot reload: zero structural change, zero reinstancing!
+		OldClass->bHasScriptBeginPlay = Spec.bHasBeginPlay;
+		OldClass->bHasScriptTick = Spec.bHasTick;
+		OldClass->bHasScriptEndPlay = Spec.bHasEndPlay;
 		bOutStructuralChange = false;
 		return OldClass;
 	}

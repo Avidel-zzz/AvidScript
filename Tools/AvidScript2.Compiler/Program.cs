@@ -49,6 +49,15 @@ public static class Program
             return res.Success ? 0 : 1;
         }
 
+        if (args.Length >= 2 && args[0] == "emit-corelib")
+        {
+            string outPath = Path.GetFullPath(args[1]);
+            Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+            File.WriteAllText(outPath, CoreLib.AvidCoreLibSource.Source);
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = true, path = outPath, bytes = CoreLib.AvidCoreLibSource.Source.Length }));
+            return 0;
+        }
+
         if (args.Length >= 1 && args[0] == "mcp")
         {
             string ueUrl = "http://127.0.0.1:19847";

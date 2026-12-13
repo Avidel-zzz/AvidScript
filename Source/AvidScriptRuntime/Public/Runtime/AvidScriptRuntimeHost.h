@@ -50,6 +50,12 @@ public:
 		FString& OutError);
 
 	bool PumpAsyncTicks(const FString& ModuleId, int32& OutCompletedCount, FString& OutError);
+	int32 PumpAllModulesFrame(float DeltaSeconds);
+	void DispatchActorBeginPlay(AActor* Actor);
+	void DispatchActorTick(AActor* Actor, float DeltaSeconds);
+	void DispatchActorEndPlay(AActor* Actor);
+	void DispatchActorEndPlayByHandle(const FString& ModuleId, const FString& ClassName, bool bHasEndPlay, uint64 PackedHandle);
+	void UnbindActor(AActor* Actor);
 	bool ExecuteEphemeralProbe(
 		TConstArrayView<uint8> WasmBytes,
 		const FString& ExportName,

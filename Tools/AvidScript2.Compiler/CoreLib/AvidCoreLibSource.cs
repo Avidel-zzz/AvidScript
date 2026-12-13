@@ -883,6 +883,26 @@ namespace AvidScript
 
     public class AvidActor : AvidObject
     {
+        private System.Threading.CancellationTokenSource _destroyCts;
+
+        public System.Threading.CancellationToken DestroyCancellationToken
+        {
+            get
+            {
+                if (_destroyCts == null) _destroyCts = new System.Threading.CancellationTokenSource();
+                return _destroyCts.Token;
+            }
+        }
+
+        public void __CancelDestroyToken()
+        {
+            if (_destroyCts != null) _destroyCts.Cancel();
+        }
+
+        public virtual void BeginPlay() { }
+        public virtual void Tick(float deltaSeconds) { }
+        public virtual void EndPlay() { }
+
         public FVector GetActorLocation()
         {
             UeHost.ActorGetLocation(NativeHandle, UeScratch.HostOffset);
@@ -1038,6 +1058,8 @@ namespace AvidScript
     internal sealed class PendingTimer
     {
         public int RemainingTicks;
+        public float RemainingSeconds;
+        public bool UseSeconds;
         public System.Threading.Tasks.Task Task;
         public System.Threading.CancellationToken Token;
     }
@@ -1046,7 +1068,7 @@ namespace AvidScript
     {
         private static System.Collections.Generic.List<PendingTimer> _timers;
 
-        public static System.Threading.Tasks.Task DelayTicks(int ticks, System.Threading.CancellationToken token)
+        public static System.Threading.Tasks.Task DelayTicks(int ticks, System.Threading.CancellationToken token = default)
         {
             System.Threading.Tasks.Task task = new System.Threading.Tasks.Task();
             if (token.IsCancellationRequested)
@@ -1061,6 +1083,7 @@ namespace AvidScript
             }
             PendingTimer entry = new PendingTimer();
             entry.RemainingTicks = ticks;
+            entry.UseSeconds = false;
             entry.Task = task;
             entry.Token = token;
             token.Register(() =>
@@ -1078,7 +1101,42 @@ namespace AvidScript
             return task;
         }
 
-        public static int PumpTick()
+        public static System.Threading.Tasks.Task DelaySeconds(float seconds, System.Threading.CancellationToken token = default)
+        {
+            System.Threading.Tasks.Task task = new System.Threading.Tasks.Task();
+            if (token.IsCancellationRequested)
+            {
+                task.Fault(new System.OperationCanceledException(token));
+                return task;
+            }
+            if (seconds <= 0.0f)
+            {
+                task.Complete();
+                return task;
+            }
+            PendingTimer entry = new PendingTimer();
+            entry.RemainingSeconds = seconds;
+            entry.UseSeconds = true;
+            entry.Task = task;
+            entry.Token = token;
+            token.Register(() =>
+            {
+                if (!task.IsCompleted)
+                {
+                    task.Fault(new System.OperationCanceledException(token));
+                }
+            });
+            if (_timers == null)
+            {
+                _timers = new System.Collections.Generic.List<PendingTimer>();
+            }
+            _timers.Add(entry);
+            return task;
+        }
+
+        public static int PumpTick() => PumpFrame(0.016666668f);
+
+        public static int PumpFrame(float deltaSeconds)
         {
             if (_timers == null || _timers.Count == 0) return 0;
             System.Collections.Generic.List<PendingTimer> current = _timers;
@@ -1095,8 +1153,18 @@ namespace AvidScript
                     completed = completed + 1;
                     continue;
                 }
-                entry.RemainingTicks = entry.RemainingTicks - 1;
-                if (entry.RemainingTicks <= 0)
+                bool ready = false;
+                if (entry.UseSeconds)
+                {
+                    entry.RemainingSeconds = entry.RemainingSeconds - deltaSeconds;
+                    ready = entry.RemainingSeconds <= 0.0f;
+                }
+                else
+                {
+                    entry.RemainingTicks = entry.RemainingTicks - 1;
+                    ready = entry.RemainingTicks <= 0;
+                }
+                if (ready)
                 {
                     entry.Task.Complete();
                     completed = completed + 1;

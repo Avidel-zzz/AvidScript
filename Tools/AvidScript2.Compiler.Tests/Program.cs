@@ -381,6 +381,8 @@ public static class Program
                 [UProperty(EditAnywhere = true, BlueprintReadWrite = true, Category = "Combat", ReplicatedUsing = "OnRep_Damage")]
                 public float Damage { get; set; }
 
+                public void OnRep_Damage() { }
+
                 [UFunction(BlueprintCallable = true, Category = "Combat")]
                 [AvidExport("AProjectile2_ComputeHit")]
                 public static int ComputeHit(int baseDmg, int critMult) => baseDmg * critMult;
@@ -543,6 +545,28 @@ public static class Program
         string checkResp = mcp.HandleJsonRpcLine(checkReq) ?? "";
         AssertTrue("9b. MCP avidscript_check_offline succeeds", checkResp.Contains("\\u0022success\\u0022:true") || checkResp.Contains("\"success\":true"));
         Console.WriteLine("  [PASS] 9b. Standard MCP 2024-11-05 JSON-RPC Stdio Server");
+
+        // ------------------------------------------------------------------
+        // Suite 10: Built-in Roslyn UE 5.8 Semantic Analyzer (AVID001-AVID006)
+        // ------------------------------------------------------------------
+        var r1 = compiler.Compile("using AvidScript; [UClass] public class BadBase { }", "BadBase.cs");
+        AssertTrue("10. AVID001 rejects non-UE base class", !r1.Success && r1.Diagnostics.Any(d => d.Id == "AVID001"));
+
+        var r2 = compiler.Compile("using AvidScript; [UClass] public class BadGen<T> : AvidActor { }", "BadGen.cs");
+        AssertTrue("10. AVID002 rejects generic [UClass]", !r2.Success && r2.Diagnostics.Any(d => d.Id == "AVID002"));
+
+        var r3 = compiler.Compile("using AvidScript; [UClass] public class BadRep : AvidActor { [UProperty(ReplicatedUsing=\"MissingOnRep\")] public int Hp { get; set; } }", "BadRep.cs");
+        AssertTrue("10. AVID003 rejects missing ReplicatedUsing method", !r3.Success && r3.Diagnostics.Any(d => d.Id == "AVID003"));
+
+        var r4 = compiler.Compile("using AvidScript; [UClass] public class BadRpc : AvidActor { [UFunction(Server=true)] public int ServerFire() => 1; }", "BadRpc.cs");
+        AssertTrue("10. AVID004 rejects non-void RPC", !r4.Success && r4.Diagnostics.Any(d => d.Id == "AVID004"));
+
+        var r5 = compiler.Compile("using AvidScript; [UClass] public class BadPure : AvidActor { [UFunction(BlueprintPure=true)] public void PureVoid() { } }", "BadPure.cs");
+        AssertTrue("10. AVID005 rejects void BlueprintPure", !r5.Success && r5.Diagnostics.Any(d => d.Id == "AVID005"));
+
+        var r6 = compiler.Compile("using AvidScript; [UClass] public class BadProp : AvidActor { [UProperty] public System.Action Callback { get; set; } }", "BadProp.cs");
+        AssertTrue("10. AVID006 rejects non-reflectable [UProperty] type", !r6.Success && r6.Diagnostics.Any(d => d.Id == "AVID006"));
+        Console.WriteLine("  [PASS] 10. Built-in Roslyn UE 5.8 Semantic Analyzer (AVID001-AVID006)");
 
         Console.WriteLine($"AvidScript2.Compiler tests: {_passed}/{_total} passed");
         return 0;

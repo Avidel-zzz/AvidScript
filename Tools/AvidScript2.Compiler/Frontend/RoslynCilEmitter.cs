@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json.Serialization;
+using AvidScript2.Compiler.Analysis;
 using AvidScript2.Compiler.CoreLib;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
@@ -49,6 +50,9 @@ public sealed record DynamicUeClassMetadata(
     [property: JsonPropertyName("base_class")] string BaseClass,
     [property: JsonPropertyName("blueprintable")] bool Blueprintable,
     [property: JsonPropertyName("blueprint_type")] bool BlueprintType,
+    [property: JsonPropertyName("has_begin_play")] bool HasBeginPlay,
+    [property: JsonPropertyName("has_tick")] bool HasTick,
+    [property: JsonPropertyName("has_end_play")] bool HasEndPlay,
     [property: JsonPropertyName("properties")] IReadOnlyList<DynamicUePropertyMetadata> Properties,
     [property: JsonPropertyName("functions")] IReadOnlyList<DynamicUeFunctionMetadata> Functions);
 
@@ -105,6 +109,21 @@ public sealed class RoslynCilEmitter
         var compilation = BaseCoreCompilation
             .WithAssemblyName(moduleName)
             .AddSyntaxTrees(userTrees);
+
+        // Run built-in Roslyn UE 5.8 semantic analyzer (AVID001-AVID006)
+        var ueDiagnostics = UeSemanticAnalyzer.Analyze(compilation);
+        if (ueDiagnostics.Any(d => d.Severity == "Error"))
+        {
+            sw.Stop();
+            return new CilEmitResult
+            {
+                Success = false,
+                PeBytes = null,
+                Diagnostics = ueDiagnostics,
+                DynamicUeClasses = Array.Empty<DynamicUeClassMetadata>(),
+                RoslynMs = sw.Elapsed.TotalMilliseconds
+            };
+        }
 
         var (ueClasses, synthClasses) = ExtractUeClasses(compilation);
         string? glueSource = BuildDynamicGlueSource(synthClasses);
@@ -169,8 +188,18 @@ public sealed class RoslynCilEmitter
                     var funcs = new List<DynamicUeFunctionMetadata>();
                     var instanceFuncs = new List<(IMethodSymbol Symbol, DynamicUeFunctionMetadata Meta)>();
 
+                    bool hasBeginPlay = false;
+                    bool hasTick = false;
+                    bool hasEndPlay = false;
+
                     foreach (var m in typeSymbol.GetMembers())
                     {
+                        if (m is IMethodSymbol lcMethod && lcMethod.MethodKind == MethodKind.Ordinary && !lcMethod.IsStatic)
+                        {
+                            if (lcMethod.Name == "BeginPlay" && lcMethod.Parameters.Length == 0) hasBeginPlay = true;
+                            else if (lcMethod.Name == "Tick" && lcMethod.Parameters.Length == 1) hasTick = true;
+                            else if (lcMethod.Name == "EndPlay" && lcMethod.Parameters.Length == 0) hasEndPlay = true;
+                        }
                         if (m is IPropertySymbol prop)
                         {
                             var uprop = FindAttribute(prop, "AvidScript.UPropertyAttribute");
@@ -234,11 +263,14 @@ public sealed class RoslynCilEmitter
                         BaseClass: typeSymbol.BaseType?.Name ?? "Object",
                         Blueprintable: GetBoolNamedArg(uclassAttr, "Blueprintable"),
                         BlueprintType: GetBoolNamedArg(uclassAttr, "BlueprintType"),
+                        HasBeginPlay: hasBeginPlay,
+                        HasTick: hasTick,
+                        HasEndPlay: hasEndPlay,
                         Properties: props,
                         Functions: funcs);
 
                     output.Add(classMeta);
-                    if (instanceFuncs.Count > 0)
+                    if (instanceFuncs.Count > 0 || hasBeginPlay || hasTick || hasEndPlay)
                     {
                         synth.Add(new SynthesizedClassInfo(typeSymbol, classMeta, syncedProps, instanceFuncs));
                     }
@@ -284,7 +316,7 @@ public sealed class RoslynCilEmitter
             sb.AppendLine($"            int n = _keys_{ci}.Count;");
             sb.AppendLine("            for (int i = 0; i < n; i++)");
             sb.AppendLine("            {");
-            sb.AppendLine($"                if (_keys_{ci}[i] == handle) {{ _keys_{ci}[i] = 0; _objs_{ci}[i] = null; return; }}");
+            sb.AppendLine($"                if (_keys_{ci}[i] == handle) {{ if (_objs_{ci}[i] is AvidScript.AvidActor __a) __a.__CancelDestroyToken(); _keys_{ci}[i] = 0; _objs_{ci}[i] = null; return; }}");
             sb.AppendLine("            }");
             sb.AppendLine("        }");
 
@@ -375,6 +407,49 @@ public sealed class RoslynCilEmitter
                 sb.AppendLine("            }");
                 sb.AppendLine("        }");
             }
+
+            // Lifecycle exports for AvidActor subclasses (BeginPlay / Tick / EndPlay + DestroyCancellationToken)
+            if (cls.Metadata.HasBeginPlay)
+            {
+                sb.AppendLine($"        [AvidScript.AvidExport(\"{cls.Metadata.Name}___BeginPlay\")]");
+                sb.AppendLine($"        public static void __Lifecycle_{ci}_BeginPlay(long __handle)");
+                sb.AppendLine("        {");
+                sb.AppendLine($"            var __self = GetOrCreate_{ci}(__handle);");
+                foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPullProperty(sb, propIdx, propSym.Name, normType);
+                sb.AppendLine("            try { __self.BeginPlay(); }");
+                sb.AppendLine("            finally {");
+                foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                sb.AppendLine("            }");
+                sb.AppendLine("        }");
+            }
+            if (cls.Metadata.HasTick)
+            {
+                sb.AppendLine($"        [AvidScript.AvidExport(\"{cls.Metadata.Name}___Tick\")]");
+                sb.AppendLine($"        public static void __Lifecycle_{ci}_Tick(long __handle, float __deltaSeconds)");
+                sb.AppendLine("        {");
+                sb.AppendLine($"            var __self = GetOrCreate_{ci}(__handle);");
+                foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPullProperty(sb, propIdx, propSym.Name, normType);
+                sb.AppendLine("            try { __self.Tick(__deltaSeconds); }");
+                sb.AppendLine("            finally {");
+                foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                sb.AppendLine("            }");
+                sb.AppendLine("        }");
+            }
+            if (cls.Metadata.HasEndPlay)
+            {
+                sb.AppendLine($"        [AvidScript.AvidExport(\"{cls.Metadata.Name}___EndPlay\")]");
+                sb.AppendLine($"        public static void __Lifecycle_{ci}_EndPlay(long __handle)");
+                sb.AppendLine("        {");
+                sb.AppendLine($"            var __self = GetOrCreate_{ci}(__handle);");
+                sb.AppendLine("            __self.__CancelDestroyToken();");
+                foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPullProperty(sb, propIdx, propSym.Name, normType);
+                sb.AppendLine("            try { __self.EndPlay(); }");
+                sb.AppendLine("            finally {");
+                foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                sb.AppendLine($"                Unbind_{ci}(__handle);");
+                sb.AppendLine("            }");
+                sb.AppendLine("        }");
+            }
         }
 
         sb.AppendLine("        [AvidScript.AvidExport(\"__avid_unbind_actor\")]");
@@ -388,6 +463,8 @@ public sealed class RoslynCilEmitter
 
         sb.AppendLine("        [AvidScript.AvidExport(\"__avid_pump_tick\")]");
         sb.AppendLine("        public static int __AvidPumpTick() => AvidScript.AvidScheduler.PumpTick();");
+        sb.AppendLine("        [AvidScript.AvidExport(\"__avid_pump_frame\")]");
+        sb.AppendLine("        public static int __AvidPumpFrame(float deltaSeconds) => AvidScript.AvidScheduler.PumpFrame(deltaSeconds);");
 
         sb.AppendLine("    }");
         sb.AppendLine("}");

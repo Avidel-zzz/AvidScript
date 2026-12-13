@@ -1072,6 +1072,7 @@ bool FAvidScriptRuntimeHost::LoadOrReloadModule(
 		{
 			return false;
 		}
+		DynClass->OwningModuleId = ModuleId;
 		BindDynamicClassFunctions(DynClass, Spec, Slot.ToSharedRef());
 		Slot->RegisteredClassNames.Add(Spec.ClassName);
 		OutResult.RegisteredClasses.Add(Spec.ClassName);
@@ -1104,6 +1105,135 @@ bool FAvidScriptRuntimeHost::PumpAsyncTicks(const FString& ModuleId, int32& OutC
 	}
 	(*Found)->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
 	return (*Found)->ActiveInstance->CallExportI32(TEXT("__avid_pump_tick"), {}, OutCompletedCount, OutError);
+}
+
+int32 FAvidScriptRuntimeHost::PumpAllModulesFrame(const float DeltaSeconds)
+{
+	int32 TotalCompleted = 0;
+	for (const TPair<FString, TSharedPtr<FLoadedModule>>& Pair : LoadedModules)
+	{
+		const TSharedPtr<FLoadedModule>& Mod = Pair.Value;
+		if (!Mod.IsValid() || !Mod->ActiveInstance.IsValid()) continue;
+		if (!Mod->ActiveInstance->HasExport(TEXT("__avid_pump_frame"))) continue;
+
+		Mod->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
+		const FAvidScriptWasmValue Arg = FAvidScriptWasmValue::MakeF32(DeltaSeconds);
+		int32 Completed = 0;
+		FString Err;
+		if (Mod->ActiveInstance->CallExportI32(TEXT("__avid_pump_frame"), MakeArrayView(&Arg, 1), Completed, Err))
+		{
+			TotalCompleted += Completed;
+		}
+		else
+		{
+			LastRuntimeError = FString::Printf(TEXT("Guest trap in __avid_pump_frame (%s): %s"), *Pair.Key, *Err);
+			UE_LOG(LogAvidScript2Runtime, Error, TEXT("%s"), *LastRuntimeError);
+		}
+	}
+	return TotalCompleted;
+}
+
+void FAvidScriptRuntimeHost::DispatchActorBeginPlay(AActor* Actor)
+{
+	if (!IsValid(Actor)) return;
+	const UAvidScriptDynamicClass* DynClass = Cast<UAvidScriptDynamicClass>(Actor->GetClass());
+	if (DynClass == nullptr || !DynClass->bHasScriptBeginPlay) return;
+	TSharedPtr<FLoadedModule>* Found = LoadedModules.Find(DynClass->OwningModuleId);
+	if (Found == nullptr || !Found->IsValid() || !(*Found)->ActiveInstance.IsValid()) return;
+
+	FAvidScriptObjectHandleResult Res;
+	const FAvidScriptObjectHandle Handle = ObjectRegistry.RegisterObject(Actor, Res, false);
+	const FAvidScriptWasmValue Arg = FAvidScriptWasmValue::MakeI64(static_cast<int64>(Handle.ToUInt64()));
+	const FString ExportName = DynClass->GetName() + TEXT("___BeginPlay");
+	if ((*Found)->ActiveInstance->HasExport(ExportName))
+	{
+		(*Found)->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
+		TArray<FAvidScriptWasmValue> Out;
+		FString Err;
+		if (!(*Found)->ActiveInstance->CallExport(ExportName, MakeArrayView(&Arg, 1), Out, Err))
+		{
+			LastRuntimeError = FString::Printf(TEXT("Guest trap in %s: %s"), *ExportName, *Err);
+			UE_LOG(LogAvidScript2Runtime, Error, TEXT("%s"), *LastRuntimeError);
+		}
+	}
+}
+
+void FAvidScriptRuntimeHost::DispatchActorTick(AActor* Actor, const float DeltaSeconds)
+{
+	if (!IsValid(Actor)) return;
+	const UAvidScriptDynamicClass* DynClass = Cast<UAvidScriptDynamicClass>(Actor->GetClass());
+	if (DynClass == nullptr || !DynClass->bHasScriptTick) return;
+	TSharedPtr<FLoadedModule>* Found = LoadedModules.Find(DynClass->OwningModuleId);
+	if (Found == nullptr || !Found->IsValid() || !(*Found)->ActiveInstance.IsValid()) return;
+
+	FAvidScriptObjectHandleResult Res;
+	const FAvidScriptObjectHandle Handle = ObjectRegistry.RegisterObject(Actor, Res, false);
+	const FAvidScriptWasmValue Args[2] = {
+		FAvidScriptWasmValue::MakeI64(static_cast<int64>(Handle.ToUInt64())),
+		FAvidScriptWasmValue::MakeF32(DeltaSeconds)
+	};
+	const FString ExportName = DynClass->GetName() + TEXT("___Tick");
+	if ((*Found)->ActiveInstance->HasExport(ExportName))
+	{
+		(*Found)->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
+		TArray<FAvidScriptWasmValue> Out;
+		FString Err;
+		if (!(*Found)->ActiveInstance->CallExport(ExportName, MakeArrayView(Args, 2), Out, Err))
+		{
+			LastRuntimeError = FString::Printf(TEXT("Guest trap in %s: %s"), *ExportName, *Err);
+			UE_LOG(LogAvidScript2Runtime, Error, TEXT("%s"), *LastRuntimeError);
+		}
+	}
+}
+
+void FAvidScriptRuntimeHost::DispatchActorEndPlay(AActor* Actor)
+{
+	if (Actor == nullptr) return;
+	const UAvidScriptDynamicClass* DynClass = Cast<UAvidScriptDynamicClass>(Actor->GetClass());
+	if (DynClass == nullptr) return;
+
+	FAvidScriptObjectHandleResult Res;
+	const FAvidScriptObjectHandle Handle = ObjectRegistry.RegisterObject(Actor, Res, false);
+	DispatchActorEndPlayByHandle(DynClass->OwningModuleId, DynClass->GetName(), DynClass->bHasScriptEndPlay, Handle.ToUInt64());
+}
+
+void FAvidScriptRuntimeHost::DispatchActorEndPlayByHandle(
+	const FString& ModuleId,
+	const FString& ClassName,
+	const bool bHasEndPlay,
+	const uint64 PackedHandle)
+{
+	if (PackedHandle == 0) return;
+	TSharedPtr<FLoadedModule>* Found = LoadedModules.Find(ModuleId);
+	if (Found != nullptr && Found->IsValid() && (*Found)->ActiveInstance.IsValid())
+	{
+		const FAvidScriptWasmValue Arg = FAvidScriptWasmValue::MakeI64(static_cast<int64>(PackedHandle));
+		const FString ExportName = ClassName + TEXT("___EndPlay");
+		if (bHasEndPlay && (*Found)->ActiveInstance->HasExport(ExportName))
+		{
+			(*Found)->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
+			TArray<FAvidScriptWasmValue> Out;
+			FString Err;
+			if (!(*Found)->ActiveInstance->CallExport(ExportName, MakeArrayView(&Arg, 1), Out, Err))
+			{
+				LastRuntimeError = FString::Printf(TEXT("Guest trap in %s: %s"), *ExportName, *Err);
+				UE_LOG(LogAvidScript2Runtime, Error, TEXT("%s"), *LastRuntimeError);
+			}
+		}
+		else if ((*Found)->ActiveInstance->HasExport(TEXT("__avid_unbind_actor")))
+		{
+			TArray<FAvidScriptWasmValue> Out;
+			FString Err;
+			(*Found)->ActiveInstance->CallExport(TEXT("__avid_unbind_actor"), MakeArrayView(&Arg, 1), Out, Err);
+		}
+	}
+	FAvidScriptObjectHandleResult Res;
+	ObjectRegistry.ReleaseHandle(FAvidScriptObjectHandle::FromUInt64(PackedHandle), Res, false);
+}
+
+void FAvidScriptRuntimeHost::UnbindActor(AActor* Actor)
+{
+	DispatchActorEndPlay(Actor);
 }
 
 bool FAvidScriptRuntimeHost::ExecuteEphemeralProbe(

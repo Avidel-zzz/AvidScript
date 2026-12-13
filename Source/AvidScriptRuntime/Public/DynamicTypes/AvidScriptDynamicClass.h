@@ -45,6 +45,9 @@ struct FAvidScriptDynamicClassSpec
 	FString BaseClassName = TEXT("AActor");
 	bool bBlueprintable = true;
 	bool bBlueprintType = true;
+	bool bHasBeginPlay = false;
+	bool bHasTick = false;
+	bool bHasEndPlay = false;
 	TArray<FAvidScriptDynamicPropertySpec> Properties;
 	TArray<FAvidScriptDynamicFunctionSpec> Functions;
 
@@ -67,6 +70,10 @@ class AVIDSCRIPTRUNTIME_API UAvidScriptDynamicClass : public UBlueprintGenerated
 public:
 	uint32 StructuralGeneration = 0;
 	FString StructuralSignature;
+	FString OwningModuleId;
+	bool bHasScriptBeginPlay = false;
+	bool bHasScriptTick = false;
+	bool bHasScriptEndPlay = false;
 	TArray<FProperty*> OrderedScriptProperties;
 	TMap<FName, FAvidScriptDynamicFunctionHandler> FunctionHandlers;
 
