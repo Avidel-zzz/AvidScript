@@ -446,6 +446,12 @@ public sealed class RoslynCilEmitter
             "AvidScript.FVector" => "FVector",
             "AvidScript.FRotator" => "FRotator",
             "AvidScript.FTransform" => "FTransform",
+            "AvidScript.FHitResult" => "FHitResult",
+            "AvidScript.FGameplayTag" => "FGameplayTag",
+            "System.Collections.Generic.List<int>" => "TArray<int>",
+            "System.Collections.Generic.List<string>" => "TArray<string>",
+            "System.Collections.Generic.List<AvidScript.AvidActor>" => "TArray<AActor>",
+            "System.Collections.Generic.List<AvidScript.AvidObject>" => "TArray<UObject>",
             _ => s
         };
     }

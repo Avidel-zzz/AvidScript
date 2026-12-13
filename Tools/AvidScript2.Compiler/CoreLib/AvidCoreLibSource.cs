@@ -817,6 +817,15 @@ namespace AvidScript
         [AvidImport("ue", "actor_set_rotation")] public static extern int ActorSetRotation(long handle, int inOffset);
         [AvidImport("ue", "object_get_name")] public static extern int ObjectGetName(long handle, int outOffset, int maxChars);
         [AvidImport("ue", "log_info")] public static extern void LogInfo(int inOffset, int charCount);
+        [AvidImport("ue", "reflect_resolve_func")] public static extern int ReflectResolveFunc(int classOff, int classLen, int funcOff, int funcLen);
+        [AvidImport("ue", "reflect_resolve_prop")] public static extern int ReflectResolveProp(int classOff, int classLen, int propOff, int propLen);
+        [AvidImport("ue", "reflect_invoke")] public static extern int ReflectInvoke(long handle, int funcToken, int argsOff, int outOff);
+        [AvidImport("ue", "reflect_get_prop")] public static extern int ReflectGetProp(long handle, int propToken, int outOff, int maxBytes);
+        [AvidImport("ue", "reflect_set_prop")] public static extern int ReflectSetProp(long handle, int propToken, int inOff, int byteLen);
+        [AvidImport("ue", "reflect_array_len")] public static extern int ReflectArrayLen(long handle, int propToken);
+        [AvidImport("ue", "reflect_array_clear")] public static extern int ReflectArrayClear(long handle, int propToken);
+        [AvidImport("ue", "reflect_array_get")] public static extern int ReflectArrayGet(long handle, int propToken, int index, int outOff, int maxBytes);
+        [AvidImport("ue", "reflect_array_add")] public static extern int ReflectArrayAdd(long handle, int propToken, int inOff, int byteLen);
 
         public static string ReadPropString(long handle, int propIndex)
         {
@@ -896,6 +905,129 @@ namespace AvidScript
         {
             UeScratch.WriteRotator(UeScratch.HostOffset, rotation);
             return UeHost.ActorSetRotation(NativeHandle, UeScratch.HostOffset) != 0;
+        }
+    }
+
+    public struct FGameplayTag
+    {
+        public string TagName;
+        public FGameplayTag(string tagName) { TagName = tagName; }
+    }
+
+    public struct FHitResult
+    {
+        public bool BlockingHit;
+        public float Distance;
+        public FVector ImpactPoint;
+        public FVector ImpactNormal;
+        public string BoneName;
+        public long HitActorHandle;
+    }
+
+    /// <summary>
+    /// Generalized O(1) cached UE reflection bridge: zero manual per-API wrappers, zero manual Release().
+    /// Scratch buffer regions: [0..4095] transient host/resolve, [32768..49151] reflect args, [49152..65535] reflect out.
+    /// </summary>
+    public static class UeReflect
+    {
+        public const int ArgsOffset = 32768;
+        public const int OutOffset = 49152;
+        public const int MaxOutBytes = 16384;
+
+        public static int ResolveFunction(string className, string funcName)
+        {
+            int cLen = UeScratch.WriteStringUtf16(0, className);
+            int fOff = 1024;
+            int fLen = UeScratch.WriteStringUtf16(fOff, funcName);
+            return UeHost.ReflectResolveFunc(0, cLen, fOff, fLen);
+        }
+
+        public static int ResolveProperty(string className, string propName)
+        {
+            int cLen = UeScratch.WriteStringUtf16(0, className);
+            int pOff = 1024;
+            int pLen = UeScratch.WriteStringUtf16(pOff, propName);
+            return UeHost.ReflectResolveProp(0, cLen, pOff, pLen);
+        }
+
+        public static int WriteLenPrefixedString(int offset, string value)
+        {
+            int len = UeScratch.WriteStringUtf16(offset + 4, value);
+            UeScratch.WriteI32(offset, len);
+            return 4 + (len << 1);
+        }
+
+        public static string ReadLenPrefixedString(int offset, out int nextOffset)
+        {
+            int len = UeScratch.ReadI32(offset);
+            string s = len <= 0 ? "" : UeScratch.ReadStringUtf16(offset + 4, len);
+            nextOffset = offset + 4 + (len << 1);
+            return s;
+        }
+
+        public static FHitResult ReadHitResult(int offset)
+        {
+            FHitResult hr = new FHitResult();
+            hr.BlockingHit = UeScratch.ReadI32(offset) != 0;
+            hr.Distance = UeScratch.ReadF32(offset + 4);
+            hr.ImpactPoint = UeScratch.ReadVector(offset + 8);
+            hr.ImpactNormal = UeScratch.ReadVector(offset + 32);
+            hr.HitActorHandle = UeScratch.ReadI64(offset + 56);
+            int nextOff;
+            hr.BoneName = ReadLenPrefixedString(offset + 64, out nextOff);
+            return hr;
+        }
+
+        public static int WriteHitResult(int offset, FHitResult hr)
+        {
+            UeScratch.WriteI32(offset, hr.BlockingHit ? 1 : 0);
+            UeScratch.WriteF32(offset + 4, hr.Distance);
+            UeScratch.WriteVector(offset + 8, hr.ImpactPoint);
+            UeScratch.WriteVector(offset + 32, hr.ImpactNormal);
+            UeScratch.WriteI64(offset + 56, hr.HitActorHandle);
+            int strBytes = WriteLenPrefixedString(offset + 64, hr.BoneName);
+            return 64 + strBytes;
+        }
+
+        public static FHitResult GetHitResultProperty(long objHandle, int propToken)
+        {
+            int bytes = UeHost.ReflectGetProp(objHandle, propToken, OutOffset, MaxOutBytes);
+            return bytes >= 68 ? ReadHitResult(OutOffset) : new FHitResult();
+        }
+
+        public static bool SetHitResultProperty(long objHandle, int propToken, FHitResult value)
+        {
+            int bytes = WriteHitResult(ArgsOffset, value);
+            return UeHost.ReflectSetProp(objHandle, propToken, ArgsOffset, bytes) != 0;
+        }
+
+        public static int ArrayLength(long objHandle, int propToken) => UeHost.ReflectArrayLen(objHandle, propToken);
+        public static bool ArrayClear(long objHandle, int propToken) => UeHost.ReflectArrayClear(objHandle, propToken) != 0;
+
+        public static bool ArrayAddString(long objHandle, int propToken, string value)
+        {
+            int bytes = WriteLenPrefixedString(ArgsOffset, value);
+            return UeHost.ReflectArrayAdd(objHandle, propToken, ArgsOffset, bytes) != 0;
+        }
+
+        public static string ArrayGetString(long objHandle, int propToken, int index)
+        {
+            int bytes = UeHost.ReflectArrayGet(objHandle, propToken, index, OutOffset, MaxOutBytes);
+            if (bytes < 4) return "";
+            int nextOff;
+            return ReadLenPrefixedString(OutOffset, out nextOff);
+        }
+
+        public static bool ArrayAddObjectHandle(long objHandle, int propToken, long itemHandle)
+        {
+            UeScratch.WriteI64(ArgsOffset, itemHandle);
+            return UeHost.ReflectArrayAdd(objHandle, propToken, ArgsOffset, 8) != 0;
+        }
+
+        public static long ArrayGetObjectHandle(long objHandle, int propToken, int index)
+        {
+            int bytes = UeHost.ReflectArrayGet(objHandle, propToken, index, OutOffset, MaxOutBytes);
+            return bytes >= 8 ? UeScratch.ReadI64(OutOffset) : 0L;
         }
     }
 

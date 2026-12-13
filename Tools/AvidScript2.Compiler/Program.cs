@@ -23,9 +23,33 @@ public static class Program
             return res.Success ? 0 : 1;
         }
 
+        if (args.Length >= 2 && args[0] == "check")
+        {
+            // Headless offline verification for AI Agents (zero UE Editor startup, <100ms!)
+            var sources = new Dictionary<string, string>(StringComparer.Ordinal);
+            for (int i = 1; i < args.Length; i++)
+            {
+                string p = args[i];
+                if (Directory.Exists(p))
+                {
+                    foreach (string file in Directory.GetFiles(p, "*.cs", SearchOption.AllDirectories))
+                    {
+                        sources[Path.GetRelativePath(p, file).Replace('\\', '/')] = File.ReadAllText(file);
+                    }
+                }
+                else if (File.Exists(p))
+                {
+                    sources[Path.GetFileName(p)] = File.ReadAllText(p);
+                }
+            }
+            var res = service.Compile(sources);
+            Console.WriteLine(JsonSerializer.Serialize(res, new JsonSerializerOptions { WriteIndented = true }));
+            return res.Success ? 0 : 1;
+        }
+
         if (args.Length >= 1 && args[0] == "daemon")
         {
-            // Persistent line-delimited JSON stdin/stdout daemon (zero cold startup, <100ms incremental, pure in-memory IPC)
+            // Persistent line-delimited JSON stdin/stdout daemon (zero cold startup, <50ms warm incremental)
             string? line;
             while ((line = Console.ReadLine()) != null)
             {
@@ -41,13 +65,26 @@ public static class Program
                         Console.Out.Flush();
                         continue;
                     }
-                    if (cmd == "compile_source")
+                    if (cmd == "compile_source" || cmd == "compile_sources")
                     {
-                        string fileName = doc.RootElement.TryGetProperty("file_name", out var fnEl)
-                            ? (fnEl.GetString() ?? "Script.cs")
-                            : "Script.cs";
-                        string source = doc.RootElement.GetProperty("source").GetString() ?? "";
-                        var res = service.Compile(source, fileName);
+                        AvidScript2CompileResult res;
+                        if (doc.RootElement.TryGetProperty("sources", out var sourcesEl) && sourcesEl.ValueKind == JsonValueKind.Object)
+                        {
+                            var map = new Dictionary<string, string>(StringComparer.Ordinal);
+                            foreach (var prop in sourcesEl.EnumerateObject())
+                            {
+                                map[prop.Name] = prop.Value.GetString() ?? "";
+                            }
+                            res = service.Compile(map);
+                        }
+                        else
+                        {
+                            string fileName = doc.RootElement.TryGetProperty("file_name", out var fnEl)
+                                ? (fnEl.GetString() ?? "Script.cs")
+                                : "Script.cs";
+                            string source = doc.RootElement.GetProperty("source").GetString() ?? "";
+                            res = service.Compile(source, fileName);
+                        }
                         var payload = new
                         {
                             success = res.Success,
@@ -96,6 +133,7 @@ public static class Program
         Console.WriteLine("AvidScript 2.0 CIL -> WasmGC + Wasm Exceptions Compiler");
         Console.WriteLine("Usage:");
         Console.WriteLine("  AvidScript2.Compiler compile <input.cs> [output.wasm]");
+        Console.WriteLine("  AvidScript2.Compiler check <file_or_dir> [...]");
         Console.WriteLine("  AvidScript2.Compiler daemon");
         return 0;
     }

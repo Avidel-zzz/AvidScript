@@ -240,6 +240,16 @@ bool FAvidScriptCompilerDaemonClient::CompileSource(
 	FAvidScriptDaemonCompileResult& OutResult,
 	FString& OutError)
 {
+	TMap<FString, FString> Single;
+	Single.Add(FileName, CSharpSource);
+	return CompileSources(Single, OutResult, OutError);
+}
+
+bool FAvidScriptCompilerDaemonClient::CompileSources(
+	const TMap<FString, FString>& Sources,
+	FAvidScriptDaemonCompileResult& OutResult,
+	FString& OutError)
+{
 	OutResult = FAvidScriptDaemonCompileResult();
 	OutError.Reset();
 
@@ -254,9 +264,13 @@ bool FAvidScriptCompilerDaemonClient::CompileSource(
 	const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
 		TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&RequestJson);
 	Writer->WriteObjectStart();
-	Writer->WriteValue(TEXT("cmd"), TEXT("compile_source"));
-	Writer->WriteValue(TEXT("file_name"), FileName);
-	Writer->WriteValue(TEXT("source"), CSharpSource);
+	Writer->WriteValue(TEXT("cmd"), TEXT("compile_sources"));
+	Writer->WriteObjectStart(TEXT("sources"));
+	for (const TPair<FString, FString>& Pair : Sources)
+	{
+		Writer->WriteValue(Pair.Key, Pair.Value);
+	}
+	Writer->WriteObjectEnd();
 	Writer->WriteObjectEnd();
 	Writer->Close();
 
@@ -354,8 +368,20 @@ bool FAvidScriptCompilerDaemonClient::CompileAndHotReload(
 	FAvidScriptModuleReloadResult& OutReload,
 	FString& OutError)
 {
+	TMap<FString, FString> Single;
+	Single.Add(FileName, CSharpSource);
+	return CompileAndHotReloadSources(ModuleId, Single, OutCompile, OutReload, OutError);
+}
+
+bool FAvidScriptCompilerDaemonClient::CompileAndHotReloadSources(
+	const FString& ModuleId,
+	const TMap<FString, FString>& Sources,
+	FAvidScriptDaemonCompileResult& OutCompile,
+	FAvidScriptModuleReloadResult& OutReload,
+	FString& OutError)
+{
 	OutReload = FAvidScriptModuleReloadResult();
-	if (!CompileSource(FileName, CSharpSource, OutCompile, OutError))
+	if (!CompileSources(Sources, OutCompile, OutError))
 	{
 		return false;
 	}

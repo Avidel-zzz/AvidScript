@@ -364,9 +364,9 @@ FProperty* FAvidScriptDynamicTypeRegistry::CreatePropertyForType(
 	{
 		return new FNameProperty(Owner, Name);
 	}
-	if (Norm == TEXT("FVector") || Norm == TEXT("FRotator") || Norm == TEXT("FTransform"))
+	if (Norm == TEXT("FVector") || Norm == TEXT("FRotator") || Norm == TEXT("FTransform") || Norm == TEXT("FHitResult") || Norm == TEXT("FGameplayTag"))
 	{
-		const FString StructName = Norm.RightChop(1); // Vector / Rotator / Transform
+		const FString StructName = Norm.RightChop(1); // Vector / Rotator / Transform / HitResult / GameplayTag
 		UScriptStruct* FoundStruct = FindFirstObject<UScriptStruct>(*StructName, EFindFirstObjectOptions::NativeFirst);
 		if (FoundStruct == nullptr)
 		{
@@ -376,6 +376,19 @@ FProperty* FAvidScriptDynamicTypeRegistry::CreatePropertyForType(
 		FStructProperty* StructProp = new FStructProperty(Owner, Name);
 		StructProp->Struct = FoundStruct;
 		return StructProp;
+	}
+	if (Norm.StartsWith(TEXT("TArray<")) && Norm.EndsWith(TEXT(">")))
+	{
+		const FString InnerTypeName = Norm.Mid(7, Norm.Len() - 8).TrimStartAndEnd();
+		FArrayProperty* ArrayProp = new FArrayProperty(Owner, Name);
+		FProperty* InnerProp = CreatePropertyForType(ArrayProp, Name, InnerTypeName, OutError);
+		if (InnerProp == nullptr)
+		{
+			delete ArrayProp;
+			return nullptr;
+		}
+		ArrayProp->AddCppProperty(InnerProp);
+		return ArrayProp;
 	}
 	if (Norm == TEXT("AActor") || Norm == TEXT("UObject"))
 	{

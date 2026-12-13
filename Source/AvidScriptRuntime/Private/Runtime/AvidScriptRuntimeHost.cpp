@@ -87,7 +87,10 @@ struct FAvidScriptRuntimeHost::FLoadedModule
 	TArray<FName> RegisteredClassNames;
 };
 
-FAvidScriptRuntimeHost::FAvidScriptRuntimeHost() = default;
+FAvidScriptRuntimeHost::FAvidScriptRuntimeHost()
+	: ReflectionBridge(ObjectRegistry)
+{
+}
 
 FAvidScriptRuntimeHost::~FAvidScriptRuntimeHost()
 {
@@ -597,6 +600,141 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			UE_LOG(LogAvidScript2Runtime, Log, TEXT("[Guest] %s"), *Msg);
 			return true;
 		});
+
+	// --- Generalized O(1) Cached UE Reflection FFI ---
+	AddImport(TEXT("reflect_resolve_func"), { K::I32, K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for reflect_resolve_func.");
+				return false;
+			}
+			FString ClassName, FuncName;
+			if (!AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, Args[0].As.I32, Args[1].As.I32, ClassName, Trap)
+				|| !AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, Args[2].As.I32, Args[3].As.I32, FuncName, Trap))
+			{
+				return false;
+			}
+			Res[0] = FAvidScriptWasmValue::MakeI32(ReflectionBridge.ResolveFunction(ClassName, FuncName));
+			return true;
+		});
+
+	AddImport(TEXT("reflect_resolve_prop"), { K::I32, K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for reflect_resolve_prop.");
+				return false;
+			}
+			FString ClassName, PropName;
+			if (!AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, Args[0].As.I32, Args[1].As.I32, ClassName, Trap)
+				|| !AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, Args[2].As.I32, Args[3].As.I32, PropName, Trap))
+			{
+				return false;
+			}
+			Res[0] = FAvidScriptWasmValue::MakeI32(ReflectionBridge.ResolveProperty(ClassName, PropName));
+			return true;
+		});
+
+	AddImport(TEXT("reflect_invoke"), { K::I64, K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for reflect_invoke.");
+				return false;
+			}
+			const bool bOk = ReflectionBridge.InvokeFunction(Args[0].As.I64, Args[1].As.I32, Mem, Args[2].As.I32, Args[3].As.I32, Trap);
+			if (!bOk) return false;
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
+
+	AddImport(TEXT("reflect_get_prop"), { K::I64, K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for reflect_get_prop.");
+				return false;
+			}
+			const int32 Written = ReflectionBridge.GetPropertyBytes(Args[0].As.I64, Args[1].As.I32, Mem, Args[2].As.I32, Args[3].As.I32, Trap);
+			if (Written < 0) return false;
+			Res[0] = FAvidScriptWasmValue::MakeI32(Written);
+			return true;
+		});
+
+	AddImport(TEXT("reflect_set_prop"), { K::I64, K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for reflect_set_prop.");
+				return false;
+			}
+			if (!ReflectionBridge.SetPropertyBytes(Args[0].As.I64, Args[1].As.I32, Mem, Args[2].As.I32, Args[3].As.I32, Trap))
+			{
+				return false;
+			}
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
+
+	AddImport(TEXT("reflect_array_len"), { K::I64, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			const int32 Len = ReflectionBridge.GetArrayLength(Args[0].As.I64, Args[1].As.I32, Trap);
+			if (Len < 0) return false;
+			Res[0] = FAvidScriptWasmValue::MakeI32(Len);
+			return true;
+		});
+
+	AddImport(TEXT("reflect_array_clear"), { K::I64, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			if (!ReflectionBridge.ClearArray(Args[0].As.I64, Args[1].As.I32, Trap)) return false;
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
+
+	AddImport(TEXT("reflect_array_get"), { K::I64, K::I32, K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for reflect_array_get.");
+				return false;
+			}
+			const int32 Written = ReflectionBridge.GetArrayElement(Args[0].As.I64, Args[1].As.I32, Args[2].As.I32, Mem, Args[3].As.I32, Args[4].As.I32, Trap);
+			if (Written < 0) return false;
+			Res[0] = FAvidScriptWasmValue::MakeI32(Written);
+			return true;
+		});
+
+	AddImport(TEXT("reflect_array_add"), { K::I64, K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem))
+			{
+				Trap = TEXT("Linear scratch memory unavailable for reflect_array_add.");
+				return false;
+			}
+			if (!ReflectionBridge.AddArrayElement(Args[0].As.I64, Args[1].As.I32, Mem, Args[2].As.I32, Args[3].As.I32, Trap))
+			{
+				return false;
+			}
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
 }
 
 void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
@@ -988,6 +1126,18 @@ bool FAvidScriptRuntimeHost::UnloadModule(const FString& ModuleId)
 	return true;
 }
 
+void FAvidScriptRuntimeHost::GetLoadedModuleSummaries(TArray<TPair<FString, TArray<FName>>>& OutModules) const
+{
+	OutModules.Reset();
+	for (const TPair<FString, TSharedPtr<FLoadedModule>>& Pair : LoadedModules)
+	{
+		if (Pair.Value.IsValid())
+		{
+			OutModules.Add(TPair<FString, TArray<FName>>(Pair.Key, Pair.Value->RegisteredClassNames));
+		}
+	}
+}
+
 void FAvidScriptRuntimeHost::Shutdown()
 {
 	TArray<FString> ModuleIds;
@@ -996,6 +1146,7 @@ void FAvidScriptRuntimeHost::Shutdown()
 	{
 		UnloadModule(Id);
 	}
+	ReflectionBridge.Reset();
 	ObjectRegistry.Reset();
 	WasmEngine.Reset();
 }

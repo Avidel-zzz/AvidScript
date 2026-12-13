@@ -51,11 +51,23 @@ public:
 		FAvidScriptDaemonCompileResult& OutResult,
 		FString& OutError);
 
+	bool CompileSources(
+		const TMap<FString, FString>& Sources,
+		FAvidScriptDaemonCompileResult& OutResult,
+		FString& OutError);
+
 	/** One-shot Editor workflow: compile C# in-memory via warm daemon and transactionally hot-reload into UE RuntimeHost. */
 	bool CompileAndHotReload(
 		const FString& ModuleId,
 		const FString& FileName,
 		const FString& CSharpSource,
+		FAvidScriptDaemonCompileResult& OutCompile,
+		FAvidScriptModuleReloadResult& OutReload,
+		FString& OutError);
+
+	bool CompileAndHotReloadSources(
+		const FString& ModuleId,
+		const TMap<FString, FString>& Sources,
 		FAvidScriptDaemonCompileResult& OutCompile,
 		FAvidScriptModuleReloadResult& OutReload,
 		FString& OutError);
