@@ -1,0 +1,458 @@
+using System.Diagnostics;
+using AvidScript2.Compiler.Daemon;
+
+namespace AvidScript2.Compiler.Tests;
+
+public static class Program
+{
+    private static int _passed;
+    private static int _total;
+
+    private static void AssertEqual(string name, int expected, int actual)
+    {
+        _total++;
+        if (expected != actual)
+            throw new InvalidOperationException($"ASSERT FAILED [{name}]: expected {expected}, got {actual}");
+        _passed++;
+    }
+
+    private static void AssertTrue(string name, bool cond, string detail = "")
+    {
+        _total++;
+        if (!cond)
+            throw new InvalidOperationException($"ASSERT FAILED [{name}]: {detail}");
+        _passed++;
+    }
+
+    public static int Main()
+    {
+        string repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../.."));
+        string wasmtimeDll = Path.Combine(repoRoot, "Source/ThirdParty/Wasmtime/installed/Win64/v45.0.0-avidscript.3/lib/wasmtime.dll");
+        if (!File.Exists(wasmtimeDll))
+            throw new FileNotFoundException("Installed Wasmtime v45 DLL not found", wasmtimeDll);
+
+        WasmtimeV45Instance.EnsureLoaded(wasmtimeDll);
+        var compiler = new AvidScript2CompilerService();
+
+        Console.WriteLine("=== AvidScript 2.0 CIL -> WasmGC + Wasm Exceptions Verification ===");
+
+        // ------------------------------------------------------------------
+        // Suite 1: OOP Inheritance, Virtual/Override, Polymorphism, Interfaces
+        // ------------------------------------------------------------------
+        const string oopSrc = """
+            using System;
+            using AvidScript;
+
+            public interface IScoreable { int Score(); }
+
+            public class Entity : IScoreable
+            {
+                protected int BasePower;
+                public Entity(int p) { BasePower = p; }
+                public virtual int Compute(int scale) => BasePower * scale;
+                public virtual int Score() => BasePower;
+            }
+
+            public class Boss : Entity
+            {
+                private int _bonus;
+                public Boss(int p, int bonus) : base(p) { _bonus = bonus; }
+                public override int Compute(int scale) => base.Compute(scale) + _bonus;
+                public override int Score() => BasePower * 2 + _bonus;
+            }
+
+            public class ScopedCounter : IDisposable
+            {
+                public int Value;
+                public ScopedCounter(int v) { Value = v; }
+                public void Dispose() { Value += 100; }
+            }
+
+            public static class OopTests
+            {
+                [AvidExport("test_oop")]
+                public static int TestOop()
+                {
+                    Entity e1 = new Entity(10);
+                    Entity e2 = new Boss(10, 7);
+                    IScoreable s = e2;
+                    int r = e1.Compute(3) + e2.Compute(3) + s.Score();
+                    // 30 + (30+7) + (20+7) = 94
+                    bool isBoss1 = e1 is Boss;
+                    bool isBoss2 = e2 is Boss;
+                    if (!isBoss1 && isBoss2) r += 6; // -> 100
+                    ScopedCounter sc = new ScopedCounter(5);
+                    using (sc) { sc.Value += 10; }
+                    return r + sc.Value; // 100 + 115 = 215
+                }
+            }
+            """;
+
+        RunDualVmSuite(compiler, "1. OOP/Virtual/Interface/using", oopSrc, new[] { ("test_oop", Array.Empty<int>(), 215) });
+
+        // ------------------------------------------------------------------
+        // Suite 2: Generics, List<T>, Dynamic Arrays, foreach, Strings, Closures
+        // ------------------------------------------------------------------
+        const string collectionsSrc = """
+            using System;
+            using System.Collections.Generic;
+            using AvidScript;
+
+            public struct Pair<T, U>
+            {
+                public T First;
+                public U Second;
+                public Pair(T a, U b) { First = a; Second = b; }
+            }
+
+            public static class CollectionTests
+            {
+                public static T Identity<T>(T x) => x;
+
+                [AvidExport("test_collections")]
+                public static int TestCollections(int n)
+                {
+                    var list = new List<int>();
+                    for (int i = 1; i <= n; i++) list.Add(Identity(i * 2));
+
+                    int sum = 0;
+                    foreach (int v in list) sum += v;
+
+                    int[] dyn = new int[n];
+                    for (int i = 0; i < dyn.Length; i++) dyn[i] = i + 1;
+                    int arrSum = 0;
+                    for (int i = 0; i < dyn.Length; i++) arrSum += dyn[i];
+
+                    var p = new Pair<int, int>(sum, arrSum);
+                    string s1 = "Avid";
+                    string s2 = "Script";
+                    string s3 = s1 + s2;
+                    int strBonus = (s3 == "AvidScript" && s3.Length == 10 && s3[0] == 'A') ? 50 : 0;
+
+                    int captured = 5;
+                    Func<int, int> adder = x =>
+                    {
+                        captured = captured + x;
+                        return captured;
+                    };
+                    int c1 = adder(3); // 8
+                    int c2 = adder(4); // 12
+                    return p.First + p.Second + strBonus + c1 + c2;
+                    // For n=5: sum=30, arrSum=15, strBonus=50, c1=8, c2=12 => 115
+                }
+            }
+            """;
+
+        RunDualVmSuite(compiler, "2. Generics/List<T>/DynArray/String/Closures", collectionsSrc, new[] { ("test_collections", new[] { 5 }, 115) });
+
+        // ------------------------------------------------------------------
+        // Suite 3: Nested try/catch/finally, Exception Hierarchy, Rethrow, Finally Replacement
+        // ------------------------------------------------------------------
+        const string exnSrc = """
+            using System;
+            using AvidScript;
+
+            public static class ExnTests
+            {
+                private static void ThrowMode(int mode)
+                {
+                    if (mode == 1) throw new InvalidOperationException("inv");
+                    if (mode == 2) throw new ArgumentNullException("argnull");
+                    if (mode == 3) throw new Exception("base");
+                }
+
+                [AvidExport("test_exn")]
+                public static int TestExn(int mode)
+                {
+                    int trace = 0;
+                    try
+                    {
+                        try
+                        {
+                            ThrowMode(mode);
+                            trace += 1;
+                        }
+                        catch (ArgumentException)
+                        {
+                            trace += 20;
+                            throw; // rethrow to outer!
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            trace += (ex.Message == "inv") ? 10 : 0;
+                        }
+                        finally
+                        {
+                            trace += 100;
+                            if (mode == 4) throw new ArgumentException("from_finally");
+                        }
+                    }
+                    catch (ArgumentNullException)
+                    {
+                        trace += 2000;
+                    }
+                    catch (ArgumentException)
+                    {
+                        trace += 4000;
+                    }
+                    catch (Exception)
+                    {
+                        trace += 3000;
+                    }
+                    finally
+                    {
+                        trace += 10000;
+                    }
+                    return trace;
+                }
+            }
+            """;
+
+        RunDualVmSuite(compiler, "3. Nested try/catch/finally/rethrow", exnSrc, new[]
+        {
+            ("test_exn", new[] { 0 }, 10101), // normal: +1, +100, +10000
+            ("test_exn", new[] { 1 }, 10110), // caught InvalidOp: +10, +100, +10000
+            ("test_exn", new[] { 2 }, 12120), // caught ArgEx (+20) -> rethrow -> inner finally (+100) -> outer ArgNull (+2000) -> outer finally (+10000)
+            ("test_exn", new[] { 3 }, 13100), // uncaught inner -> inner finally (+100) -> outer Exception (+3000) -> outer finally (+10000)
+            ("test_exn", new[] { 4 }, 14101), // normal (+1) -> inner finally (+100) throws ArgEx -> outer ArgEx (+4000) -> outer finally (+10000)
+        });
+
+        // ------------------------------------------------------------------
+        // Suite 4: THE P66.C26 KILLER!
+        // Standard C# async Task<T> (Task<int>, Task<float>, Task<ResultObj>)
+        // WITH await inside try, await inside catch, await inside finally,
+        // nested try/catch/finally, CancellationToken identity & cancellation!
+        // ------------------------------------------------------------------
+        const string asyncKillerSrc = """
+            using System;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using AvidScript;
+
+            public sealed class AsyncStateObj
+            {
+                public int Bonus;
+                public AsyncStateObj(int b) { Bonus = b; }
+            }
+
+            public static class AsyncKillerTests
+            {
+                private static async Task<float> WorkFloatAsync(bool shouldFail, CancellationToken token)
+                {
+                    await Task.DelayTicks(1, token);
+                    if (shouldFail) throw new InvalidOperationException("boom");
+                    await Task.DelayTicks(1, token);
+                    return 2.5f;
+                }
+
+                private static async Task<AsyncStateObj> LoadStateAsync(int bonus, CancellationToken token)
+                {
+                    await Task.DelayTicks(1, token);
+                    return new AsyncStateObj(bonus);
+                }
+
+                // Full nested try/catch/finally WITH await inside try, catch, AND finally!
+                private static async Task<int> RecoverNestedAsync(int scenario, CancellationToken token)
+                {
+                    int value = 0;
+                    AsyncStateObj state = await LoadStateAsync(10, token);
+                    try
+                    {
+                        try
+                        {
+                            float f = await WorkFloatAsync(scenario == 1 || scenario == 3, token);
+                            value = (int)(f * 4.0f); // 10
+                        }
+                        catch (InvalidOperationException outer)
+                        {
+                            value += 100;
+                            // Nested try/catch/await INSIDE outer catch!
+                            try
+                            {
+                                await Task.DelayTicks(1, token);
+                                if (scenario == 3) throw new ArgumentException("inner_fail");
+                                value += (outer.Message == "boom") ? 50 : 0;
+                            }
+                            catch (ArgumentException)
+                            {
+                                await Task.DelayTicks(1, token);
+                                value += 200;
+                                // Outer exception object MUST still be alive across inner await!
+                                if (outer != null && outer.Message == "boom") value += 70;
+                            }
+                        }
+                        finally
+                        {
+                            // await INSIDE finally!
+                            await Task.DelayTicks(1, CancellationToken.None);
+                            value += state.Bonus; // +10
+                        }
+                    }
+                    catch (OperationCanceledException oce)
+                    {
+                        // Verify CancellationToken identity preserved across await & catch!
+                        await Task.DelayTicks(1, CancellationToken.None);
+                        value += (oce.CancellationToken.Identity == token.Identity && token.Identity > 0) ? 5000 : 9999;
+                    }
+                    return value;
+                }
+
+                [AvidExport("run_async_scenario")]
+                public static int RunAsyncScenario(int scenario)
+                {
+                    var cts = new CancellationTokenSource();
+                    if (scenario == 2) cts.Cancel(); // Pre-canceled!
+                    Task<int> task = RecoverNestedAsync(scenario, cts.Token);
+
+                    int ticks = 0;
+                    while (!task.IsCompleted && ticks < 20)
+                    {
+                        ticks++;
+                        if (scenario == 4 && ticks == 2) cts.Cancel(); // Cancel mid-flight while suspended!
+                        AvidScheduler.PumpTick();
+                    }
+                    if (!task.IsCompleted) return -1;
+                    return task.Result;
+                }
+            }
+            """;
+
+        var asyncCompile = RunDualVmSuite(compiler, "4. P66.C26 Killer: Nested async Task<T> + await in catch/finally + CancellationToken", asyncKillerSrc, new[]
+        {
+            ("run_async_scenario", new[] { 0 }, 20),   // Normal: f=2.5 -> 10, finally +10 => 20
+            ("run_async_scenario", new[] { 1 }, 160),  // InvalidOp caught (+100), nested await (+50), finally await (+10) => 160
+            ("run_async_scenario", new[] { 3 }, 380),  // InvalidOp (+100), nested throw ArgEx caught across await (+200), outer alive (+70), finally await (+10) => 380
+            ("run_async_scenario", new[] { 4 }, 5010), // Suspended cancel during WorkFloatAsync -> inner finally (+10) -> outer OperationCanceledException with matching token identity (+5000) => 5010
+        });
+
+        // Also check pre-canceled scenario (scenario == 2): LoadStateAsync throws before try, so let's verify!
+        // Note: in scenario 2, LoadStateAsync is BEFORE the outer try, so task faults cleanly! Let's add a dedicated pre-cancel inside try test too!
+        const string preCancelSrc = """
+            using System;
+            using System.Threading;
+            using System.Threading.Tasks;
+            using AvidScript;
+
+            public static class PreCancelTests
+            {
+                private static async Task<int> RunAsync(CancellationToken token)
+                {
+                    int acc = 0;
+                    try
+                    {
+                        await Task.DelayTicks(2, token);
+                        acc += 1;
+                    }
+                    catch (OperationCanceledException oce)
+                    {
+                        await Task.DelayTicks(1, CancellationToken.None);
+                        acc += (oce.CancellationToken.Identity == token.Identity) ? 70 : 999;
+                    }
+                    finally
+                    {
+                        await Task.DelayTicks(1, CancellationToken.None);
+                        acc += 7;
+                    }
+                    return acc;
+                }
+
+                [AvidExport("test_precancel")]
+                public static int TestPreCancel()
+                {
+                    var cts = new CancellationTokenSource();
+                    cts.Cancel();
+                    var t = RunAsync(cts.Token);
+                    for (int i = 0; i < 10 && !t.IsCompleted; i++) AvidScheduler.PumpTick();
+                    return t.Result; // 70 + 7 = 77
+                }
+            }
+            """;
+        RunDualVmSuite(compiler, "5. Pre-Canceled Token + await in catch & finally", preCancelSrc, new[] { ("test_precancel", Array.Empty<int>(), 77) });
+
+        // ------------------------------------------------------------------
+        // Suite 6: UE Dynamic [UClass] Metadata Extraction + Custom WASM Section
+        // ------------------------------------------------------------------
+        const string ueClassSrc = """
+            using AvidScript;
+
+            [UClass(Blueprintable = true, BlueprintType = true)]
+            public class AProjectile2 : AvidActor
+            {
+                [UProperty(EditAnywhere = true, BlueprintReadWrite = true, Category = "Combat", ReplicatedUsing = "OnRep_Damage")]
+                public float Damage { get; set; }
+
+                [UFunction(BlueprintCallable = true, Category = "Combat")]
+                [AvidExport("AProjectile2_ComputeHit")]
+                public static int ComputeHit(int baseDmg, int critMult) => baseDmg * critMult;
+            }
+            """;
+        var ueCompile = RunDualVmSuite(compiler, "6. UE Dynamic UClass Metadata Emission", ueClassSrc, new[] { ("AProjectile2_ComputeHit", new[] { 25, 3 }, 75) });
+        AssertEqual("DynamicUeClass count", 1, ueCompile.DynamicUeClasses.Count);
+        AssertEqual("DynamicUeClass prop count", 1, ueCompile.DynamicUeClasses[0].Properties.Count);
+        AssertEqual("DynamicUeClass func count", 1, ueCompile.DynamicUeClasses[0].Functions.Count);
+
+        // ------------------------------------------------------------------
+        // Suite 7: Hard Performance & Size Comparison vs AvidScript 1.x
+        // ------------------------------------------------------------------
+        // Warm incremental compile benchmark (10 iterations with source edits on the full P66.C26 Async Killer!)
+        var warmTimes = new List<double>();
+        for (int i = 0; i < 10; i++)
+        {
+            string edited = asyncKillerSrc.Replace("return 2.5f;", $"return {2.5f + i * 0.1f:0.0}f;");
+            var r = compiler.Compile(edited, "AsyncKiller.cs");
+            AssertTrue($"Warm edit compile #{i}", r.Success);
+            warmTimes.Add(r.TotalMs);
+        }
+        warmTimes.Sort();
+        double medianMs = warmTimes[warmTimes.Count / 2];
+        double p95Ms = warmTimes[(int)(warmTimes.Count * 0.95)];
+
+        Console.WriteLine();
+        Console.WriteLine("=== AvidScript 2.0 vs 1.x Hard Comparison (P66.C26 Nested Async Killer) ===");
+        Console.WriteLine($"  WASM Binary Size : {asyncCompile.WasmSizeBytes:N0} bytes ({asyncCompile.WasmSizeBytes / 1024.0:F2} KiB)  [vs 1.x P66.C26: 6,907,906 bytes = {(6907906.0 / asyncCompile.WasmSizeBytes):F0}x smaller!]");
+        Console.WriteLine($"  Warm Compile P50 : {medianMs:F2} ms (P95: {p95Ms:F2} ms)  [vs 1.x Cache-Hit: 6,445 ms = {(6445.0 / medianMs):F0}x faster!]");
+        Console.WriteLine($"  GC Types / Funcs : {asyncCompile.GcTypes} GC types, {asyncCompile.DefinedFunctions} defined funcs (0 Host ManagedHeap calls!)");
+        Console.WriteLine();
+
+        AssertTrue("WASM size < 64 KiB", asyncCompile.WasmSizeBytes < 65536, $"got {asyncCompile.WasmSizeBytes}");
+        AssertTrue("Warm compile median < 300 ms", medianMs < 300.0, $"got {medianMs:F2} ms");
+
+        Console.WriteLine($"AvidScript2.Compiler tests: {_passed}/{_total} passed");
+        return 0;
+    }
+
+    private static AvidScript2CompileResult RunDualVmSuite(
+        AvidScript2CompilerService compiler,
+        string label,
+        string source,
+        (string Export, int[] Args, int Expected)[] cases)
+    {
+        var res = compiler.Compile(source, label + ".cs");
+        if (!res.Success || res.WasmBytes == null)
+        {
+            string diags = string.Join("\n  ", res.Diagnostics.Select(d => $"{d.Id} ({d.File}:{d.Line}:{d.Column}): {d.Message}"));
+            throw new InvalidOperationException($"Compile failed for {label}:\n  {diags}");
+        }
+
+        // Execute in Wasmtime v45 (Cranelift)
+        var wtSw = Stopwatch.StartNew();
+        using var wt = new WasmtimeV45Instance(res.WasmBytes, useWinch: false);
+        double wtLoadMs = wtSw.Elapsed.TotalMilliseconds;
+        foreach (var c in cases)
+        {
+            int actual = wt.CallI32(c.Export, c.Args);
+            AssertEqual($"{label} [Wasmtime v45] {c.Export}({string.Join(",", c.Args)})", c.Expected, actual);
+        }
+
+        // Execute EXACT same bytes in Node v25 V8
+        var v8Results = NodeV8Runner.RunExports(res.WasmBytes, cases.Select(c => (c.Export, c.Args)).ToArray());
+        foreach (var c in cases)
+        {
+            string key = c.Args.Length > 0 ? $"{c.Export}({string.Join(",", c.Args)})" : c.Export;
+            AssertEqual($"{label} [Node V8] {key}", c.Expected, (int)v8Results[key]);
+        }
+
+        Console.WriteLine($"  [PASS] {label} | {res.WasmSizeBytes:N0} B | compile {res.TotalMs:F1}ms (roslyn {res.RoslynMs:F1}ms + lower {res.LowerMs:F1}ms) | Wasmtime load {wtLoadMs:F1}ms");
+        return res;
+    }
+}

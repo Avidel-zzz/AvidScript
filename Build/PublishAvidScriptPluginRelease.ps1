@@ -203,7 +203,7 @@ function Assert-AvidScriptSourceReleaseProfile {
         }
     }
     foreach ($RequiredExclusion in @(
-            'Build/Contracts', 'Build/InvokeAgentHarness.ps1',
+            'Build/Contracts', 'Build/Verify.ps1',
             'Build/InvokePhaseWorkflow.ps1', 'Source/ThirdParty/WAMR/upstream/tests',
             'Source/ThirdParty/WAMR/upstream/test-tools', 'Tools/*.Tests')) {
         if (-not $ExcludeNames.Contains($RequiredExclusion)) {

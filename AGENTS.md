@@ -1,115 +1,69 @@
-# AvidScript Agent 入口
+# AvidScript Agent Guide
 
-本文件是 AvidScript 仓库的常驻指令，只保存不可绕过的边界和路由协议。具体工作流、命令、领域规则与历史教训由 `AgentHarness` 按需提供，不要把日期日志或 Phase 细节追加回本文件。
+本文件是 `Plugins/AvidScript` 的唯一常驻指令，只保留无法从代码直接推导的环境真相、不可妥协的工程边界与真实高频踩坑。无需任何强制 `bootstrap` 或人工路由仪式。
 
-## 强制启动
+## 仓库与工具链真相
 
-进入仓库、恢复任务、上下文压缩或网络重连后，第一个插件仓库命令必须是：
+| 项目 | 固定值 / 规则 |
+| --- | --- |
+| Git 根目录 | `Plugins/AvidScript`（默认分支 `main`）；上级 `AvidTPSTemplate` 不是插件 Git 根 |
+| Unreal Engine | 源码版 UE 5.8，引擎根固定为 `C:\UnrealEngine`，宿主工程 `../../AvidTPSTemplate.uproject` |
+| PowerShell | 自动化与构建脚本固定使用 PowerShell 7（`pwsh -NoProfile`） |
+| .NET SDK | 使用 `%USERPROFILE%\.dotnet\dotnet.exe`；`global.json` 锁定 `8.0.416`（子进程必须设置插件根 `WorkingDirectory` 以命中 `global.json`） |
+| 统一验证入口 | `pwsh -NoProfile -File Build/Verify.ps1 -Scope <Hygiene\|Managed\|Native\|Automation> [-Json]` |
+
+### .NET 进程级环境安全（强制）
+
+启动任何 `.NET` 构建或自执行测试前，仅在**当前进程**设置以下变量（禁止写入用户/机器永久环境变量，临时缓存放仓库外）：
 
 ```powershell
-pwsh -NoProfile -File Build/InvokeAgentHarness.ps1 bootstrap -Intent "<当前任务>"
+$env:DOTNET_ADD_GLOBAL_TOOLS_TO_PATH = '0'
+$env:DOTNET_NOLOGO = '1'
+$env:DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE = 'true'
+$env:DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK = '1'
+$env:DOTNET_GENERATE_ASPNET_CERTIFICATE = '0'
 ```
 
-要求：
+- 构建与测试采用单节点无常驻服务参数：`--disable-build-servers -m:1 -nodeReuse:false -p:UseSharedCompilation=false`。
+- 共享同一 `obj` 的 `.NET` 测试项目须串行运行；`OutputType=Exe` 的自执行测试必须使用 `dotnet run` 并核对自报 `passed/total`（静默 `dotnet test` 不算通过）。
 
-- 使用 PowerShell 7。Harness 失败时先修复入口或报告 blocker，不绕过它继续写产品代码。
-- 读取 bootstrap 返回的 Phase 状态、dirty/protected 状态、下一步和策略路径。
-- 修改路径明确后执行 `context -Intent "<任务>" -Paths <paths>`，只读取返回的策略包。
-- 遇到重复错误或历史不确定性时执行 `lesson-query -Tags <tags>`，每次最多读取 5 条。
-- 结束前执行 `audit`；验证范围由 `verify -Profile Auto -Paths <paths>` 给出，不临场拼接完整 Gate。
+## UE 5.8 构建与验证边界
 
-## 仓库与工具链
+- **禁止清理构建**：默认使用 `no-clean`、`-WaitMutex`、`-NoHotReloadFromIDE`。不得清理 `Binaries/`、`Intermediate/`、`Saved/`、`DerivedDataCache/` 或 Editor target 来“修构建”。隔离构建后先恢复 canonical Editor target 再核对 `BuildId`。
+- **聚焦 Runtime Automation**：使用已有 Editor 二进制，不涉及平台 SDK / Cook / Shipping 时仅在进程级设置 `UE_SKIP_UBT_SDK_SETUP=1`（防止 UE 5.8 启动期触发 `Build.bat` 并发拉起 MSBuild）。
+- **Automation 证据**：每个 Editor 进程只传一个 `Automation RunTests <Prefix>` 过滤器与唯一 `-abslog`，同时核对 `Found == Completed == Succeeded`、`Failed == 0`、队列清空与退出码为 0。构建和 Automation 不能替代 PIE、网络、视觉或 Shipping 人工验收。
+- **进程树与安全**：不结束用户的 Unreal Editor 或外部编译器进程；任务级内存/超时保护须覆盖完整子进程树，超限时仅终止本任务创建的子进程。
 
-- Git 根是当前 `Plugins/AvidScript`，不是 `AvidTPSTemplate` 工程根。Git 操作从插件根执行。
-- 默认分支为 `main`。用户已持续授权：每个可独立审查的小节完成集中验证后，立即按精确路径白名单 commit 并 push 到 `origin/main`；不等待整个 Phase 结束。该授权不包含 rebase、reset、强推或改写历史。
-- 使用源码版 Unreal Engine 5.8，引擎根固定为 `C:\UnrealEngine`。
-- .NET host 为 `%USERPROFILE%\.dotnet\dotnet.exe`，仓库 SDK 固定为 `8.0.416`。从插件 cwd 验证版本后使用；缓存与 CLI state 放在仓库外。
-- 文件发现先使用 `rg --files`，内容检索使用 `rg`。路径必须来自索引；Windows 通配符使用 `-g`，禁止猜路径。
-- 一个 shell 调用只承担一个逻辑动作或证据域。禁止用 `;`、`&&`、`||` 串联独立动作；多读取使用并行工具或拆分调用。
+## 安全与工作树纪律
 
-完整规则：`AgentHarness/policies/repository.md`。
+- 工作树可能并存用户未提交改动与进行中的实验分支：**默认保留全部无关脏文件**，禁止回退、覆盖或顺手格式化无关文件。
+- 禁止使用 `git reset --hard`、`git checkout --`、`git clean`、rebase 或 force-push，除非用户明确授权具体目标。
+- 提交必须使用**精确路径白名单**并核对 staged diff；禁止提交密钥、凭据、`C:\Users\<name>\` 个人路径、构建缓存或日志。未收到明确提交/推送授权时不主动 push。
+- 面向人阅读的架构、设计与交付文档默认使用中文，代码标识符、路径、命令与日志保持原语言；README 声明必须与当前真实可复现状态一致。
 
-## 工作树安全
+## 架构方向与模块导航
 
-- 工作树可能同时含用户改动、当前 Phase 产品改动和 Harness 改动。默认全部保留，不回退、不覆盖、不顺手格式化无关文件。
-- 当前 Phase state 中的 `protected_dirty` 是不可漂移基线。Harness 报告漂移时，停止触碰相关文件并说明差异。
-- 禁止使用 `git reset --hard`、`git checkout --`、`git clean` 或等价破坏性命令，除非用户明确授权具体目标。
-- 不清理 Editor target、`Binaries`、`Intermediate`、`Saved`、`DerivedDataCache` 或引擎输出来“尝试修好”构建。
-- 不结束用户的 Editor、编译器或其他进程。长进程返回 session id 时必须保留句柄，直到获得最终结果。
-- 不提交凭据、密钥、日志、缓存、个人目录和机器身份。文档使用仓库相对路径、`%USERPROFILE%` 或公开环境变量。
-- 修改结构化数据时使用 JSON/Schema/领域 parser，禁止字符串替换。
+AvidScript 正从 1.x（实验性自研 C# 子集前端）向 **AvidScript 2.0** 演进：以**纯插件零引擎魔改、WASM 沙箱安全与事务回滚、标准 C# 完整语义（CIL→WASM）、运行时动态 `UClass` 结构热重载、亚秒级编译体验与 AI-Native 闭环**为核心目标，全面对标并超越 Puerts 与 Unreal AngelScript。
 
-完整规则：`AgentHarness/policies/safety.md`。
+- **AvidScript 2.0 核心架构 RFC**：[Docs/AvidScript2/RFC-001_AvidScript_2_0_Architecture.md](Docs/AvidScript2/RFC-001_AvidScript_2_0_Architecture.md)
+- **历史 1.x 领域架构边界**：[Docs/Architecture/Domains/](Docs/Architecture/Domains/)（`bindings.md`、`csharp-frontend.md`、`guest-ir.md`、`runtime.md`、`vm-backends.md`、`performance.md`）
 
-## 架构底线
+### 不可妥协的系统底线
 
-AvidScript 是面向 UE 的 WASM-first、C#-first、PC-first 且 mobile-aware 的现代游戏脚本框架。目标是形成可用于真实游戏逻辑的完整闭环，并在关键路径性能、可维护性和安全性上领先现有方案。
+1. **安全隔离**：`ObjectHandle` 绝非裸 `UObject*`；跨边界访问必须校验 registry、代际、类型、World、Game Thread 与生命周期，异常输入一律 fail-closed。
+2. **依赖单向与 VM 隔离**：Runtime/Bindings 不泄漏具体 VM（Wasmtime/WAMR）实现类型，Runtime 不依赖 Editor-only API，保留 Packaged/Mobile/AOT 边界。
+3. **无手工逐 API 包装**：UE 反射 API 统一由自动反射生成器与签名族高速通道驱动，不在运行时热路径做字符串查找或每调用分配。
+4. **事务式热重载**：候选加载、校验、迁移与提交保持原子性；任何脚本错误或候选失败均安全回滚，绝不拖垮 UE Editor。
 
-不可违反：
+## UE 5.8 与 AvidScript 真实高频踩坑（Top 10）
 
-- C# 前端使用 Roslyn 获取语法与语义，输出版本化 Guest IR；Roslyn 不进入 UE Runtime，Runtime 不托管 CLR。
-- Guest IR、WASM ABI、binding descriptor 和 UE Runtime 是独立版本化合同，依赖方向保持单向。
-- VM backend 通过稳定接口隔离。Runtime/Bindings 不泄漏 WAMR、Wasmtime 或其他 backend 具体类型。
-- 一般 UE API 通过 Reflection、递归 type capability、descriptor、codec program 与 generated facade 覆盖，不逐个手写 `UFunction`/类型包装。
-- `ObjectHandle` 不是裸 `UObject*`。跨边界访问必须验证 registry、代际、类型、world、线程和生命周期。
-- Guest memory、descriptor、Schema、import/export、动态调用和复合容器全部 fail-closed；被验证的 bytes 必须就是被执行的 bytes。
-- Session 管理实例、callback、continuation、BeginPlay、Tick、event、reload、cancel 与 teardown。所有清理幂等，失效 Session 不得再次进入。
-- UObject 交互默认在 Game Thread。Runtime 不依赖 editor-only API，并保留 packaged/mobile 边界。
-- 热路径把反射发现、route 选择和 codec 编译放入冷路径，避免每调用名称查找、分配、重复 `FProperty` 遍历和多余 crossing。
-
-领域细则由 Harness 根据任务路由：
-
-| 领域 | 策略包 |
-| --- | --- |
-| C#、Roslyn、Semantic、Lowering | `AgentHarness/domains/csharp-frontend.md` |
-| Guest IR、ABI、WASM emitter、Guest Memory | `AgentHarness/domains/guest-ir.md` |
-| Reflection、UFunction、UProperty、Descriptor | `AgentHarness/domains/bindings.md` |
-| BeginPlay、Tick、Event、Reload、ObjectHandle | `AgentHarness/domains/runtime.md` |
-| WAMR、Wasmtime、JIT/AOT、Host Import | `AgentHarness/domains/vm-backends.md` |
-| Benchmark、Puerts/AngelScript 对比、性能门禁 | `AgentHarness/domains/performance.md` |
-
-## Phase 生命周期
-
-`Build/InvokePhaseWorkflow.ps1` 和 `Docs/Phase*/Phase*_State.json` 是唯一 Phase 状态机；Harness 只做发现、路由与调用，不维护第二份状态。
-
-固定顺序：
-
-1. 冻结目标、非目标、模块边界、公开 API、Schema、ABI、生命周期、平台和 Gate。
-2. 按完整能力与独立写集组织 2 至 4 个实现批次；产品代码、必要测试和最小文档一起落盘。
-3. 集成后冻结代码，执行一次集中代码与架构审查，一次列全 findings。
-4. 合并为一次集中修复；只有新 Blocker/Critical 才追加最小探针。
-5. 阶段末统一执行静态检查、受影响 .NET、no-clean UBT、Automation 和必要 benchmark。
-6. 每个架构、功能、集中修复或 Gate 小节完成集中验证后，同步 README 的已实现/未实现边界，立即白名单提交并推送；阶段末再更新中文收尾、Gate 证据和 Phase 状态。
-
-禁止把阶段拆成“小任务实现 -> 独立复审 -> 再复审”的串行链。普通问题进入阶段债务；只有崩溃、数据破坏、安全、ABI/Schema、生命周期、并发、跨平台或工具链阻塞可以打断实现。
-
-架构和写集冻结后才并行；并行写任务使用独立 worktree/branch，或证明写集完全不重叠。完整定义见 `AgentHarness/policies/phase-workflow.md` 和 `Docs/Workflow/Phase_Development_Workflow_Design.md`。
-
-## 验证与证据
-
-- 实现期保留廉价编译反馈、静态检查和高风险最小探针；完整 UE 构建、Automation 和 benchmark 默认在阶段 Gate 集中执行。
-- UE 构建默认 no-clean、`-WaitMutex`、`-NoHotReloadFromIDE`。不得清 Editor target。隔离 target 后先恢复 canonical target，再读取 BuildId。
-- AvidScript 的自执行 .NET 测试项目使用固定 SDK 的 `dotnet run`，证据必须包含 runner 自报 passed/total；静默 `dotnet test` 不算执行。
-- Automation 使用受控模板和唯一 `-abslog`，同时核对完整测试数、失败数、队列完成和进程退出。
-- 构建、静态检查和 Automation 不是 PIE、控制器、网络、视觉或真实游戏流程的替代品；人工 Gate 要明确保留。
-- 性能比较冻结 workload、配置、runtime mode、warmup、样本和统计口径；分别报告纯执行、crossing、reflection、property、event/Tick 和分配成本。
-- 候选 tree 改变、日志不完整、进程被中断或缺少结束标记时，旧证据立即失效。
-
-完整规则：`AgentHarness/policies/verification.md`。
-
-## 文档与交付
-
-- 面向用户和团队阅读的计划、架构、实现、验收与使用文档默认使用中文；代码标识符、路径、命令和日志原文保持原语言。
-- 每个交付组只记录范围、关键文件、验证命令、结果、剩余风险和下一步。不要把流水日志复制进主文档。
-- README 的功能、成熟度和性能声明必须能追溯到当前代码与可复现实验，不把计划写成已完成；每个功能小节验证通过后用简短条目同批同步，不等待整个 Phase。
-- 提交前使用精确路径白名单检查 staged Diff；不混入用户私有改动、进行中其他 Phase 或不必要生成文件。
-
-## Harness 与历史
-
-- 路由清单：`AgentHarness/manifest.json`。
-- 可执行入口：`Build/InvokeAgentHarness.ps1`。
-- 通用教训索引：`AgentHarness/lessons/rules.json`，查询结果最多 5 条。
-- 旧 `AGENTS.md` 原文：`AgentHarness/lessons/legacy-agents-2026-08-30.md`。仅在索引无法回答时定向检索，不整文件载入上下文。
-- 原文归档必须与 manifest 中的字节数和 SHA-256 一致。`audit` 负责入口大小、链接、重复 ID、未注册策略和归档完整性。
-
-新增规则时先判断：可机械验证的进入 Harness；稳定架构语义进入对应策略包；事故记录进入 `rules.json` 或 legacy 历史。根 `AGENTS.md` 只在核心边界变化时修改，并保持不超过 12 KiB，硬上限 16 KiB。
+1. **Unity Build 重定义**：UE C++ 会合并翻译单元，私有 helper 须使用领域限定名；同一命名空间下的匿名命名空间不能防跨 `.cpp` 冲突。
+2. **跨模块 `dllimport`**：头文件内联跨模块 accessor 缺失 `.cpp` 导出定义会导致链接失败；修改公共 Runtime 结构体布局后须增量重链 Editor。
+3. **零帧 `UFunction` 崩溃**：无参无返回值 `UFunction` 的 `ParmsSize == 0`，不可传 `nullptr` 给 `UStruct::InitializeStruct`；`FrameSize == 0` 时 `ProcessEvent` 直接传 `nullptr`。
+4. **动态反射对象防 GC**：挂载到常驻/Disregard-for-GC `UClass::FuncMap` 的动态 `UFunction` 或反射对象必须正确 Root / Outer 归属，否则 GC 回收引发悬空崩溃。
+5. **UE 5.8 `UObject` 抽象基类**：测试不可直接 `NewObject<UObject>()`（带 `CLASS_Abstract`）；`UBlueprint::GeneratedClass` 是 `TSubclassOf`，传给模板前调用 `.Get()`。
+6. **Windows SHA-256 坑**：`FPlatformMisc::GetSHA256Signature` 在 Windows 上会触发断言，使用项目自身 SHA-256 实现。
+7. **UBT `.Build.cs` JSON 解析**：UE 5.8 内置 .NET 10 RulesAssembly 与 `System.Text.Json` 存在引用冲突，`.Build.cs` 统一使用 `EpicGames.Core.JsonObject`。
+8. **UAT 磁盘不足伪成功**：低磁盘空间下 `RunUAT` 可能返回退出码 `0` / `BUILD SUCCESSFUL` 但截断 `.ucas`，打包验证必须校验实际产物完整性。
+9. **常驻编译进程锁句柄**：常驻 `CSharpCompilerWorker` 会锁定输出 DLL 与重定向日志句柄，更新/检查前先优雅停止。
+10. **基准公平性**：性能比较必须冻结 workload、运行模式、warmup、样本与正确性断言；绝不关闭安全/代际检查换取跑分，也不把微基准包装成全面领先。

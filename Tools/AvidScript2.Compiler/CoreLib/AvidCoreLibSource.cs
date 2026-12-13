@@ -1,0 +1,786 @@
+namespace AvidScript2.Compiler.CoreLib;
+
+/// <summary>
+/// Minimal zero-dependency C# CoreLib compiled directly alongside user scripts by Roslyn.
+/// Enables full standard C# 12+ features (inheritance, interfaces, generics, List&lt;T&gt;,
+/// strings, closures, nested try/catch/finally, and standard Roslyn async/await Task&lt;T&gt;
+/// state machines + CancellationToken) with ZERO external CLR dependency.
+/// </summary>
+public static class AvidCoreLibSource
+{
+    public const string Source = """
+namespace System
+{
+    public class Object
+    {
+        public Object() { }
+        public virtual bool Equals(object obj) => this == obj;
+        public virtual int GetHashCode() => 0;
+        public virtual string ToString() => "Object";
+    }
+
+    public abstract class ValueType : Object
+    {
+        protected ValueType() { }
+    }
+
+    public abstract class Enum : ValueType
+    {
+        protected Enum() { }
+    }
+
+    public struct Void { }
+    public struct Boolean { }
+    public struct SByte { }
+    public struct Byte { }
+    public struct Int16 { }
+    public struct UInt16 { }
+    public struct Int32 { }
+    public struct UInt32 { }
+    public struct Int64 { }
+    public struct UInt64 { }
+    public struct Single { }
+    public struct Double { }
+    public struct Char { }
+    public struct IntPtr { }
+    public struct UIntPtr { }
+    public struct RuntimeFieldHandle { }
+    public struct RuntimeTypeHandle { }
+
+    public sealed class String : Object
+    {
+        // Intrinsic: backed by WasmGC char array (array (mut i16)).
+        public extern int Length { get; }
+        public extern char this[int index] { get; }
+
+        public static extern string Concat(string a, string b);
+        public static string Concat(string a, string b, string c) => Concat(Concat(a, b), c);
+        public static string Concat(object a, object b) => Concat(a == null ? "" : a.ToString(), b == null ? "" : b.ToString());
+        public static extern bool Equals(string a, string b);
+        public static bool operator ==(string a, string b) => Equals(a, b);
+        public static bool operator !=(string a, string b) => !Equals(a, b);
+        public override bool Equals(object obj) => obj is string s && Equals(this, s);
+        public override string ToString() => this;
+    }
+
+    public abstract class Array : Object
+    {
+        public extern int Length { get; }
+    }
+
+    public abstract class Delegate : Object { }
+    public abstract class MulticastDelegate : Delegate { }
+
+    public delegate void Action();
+    public delegate void Action<in T>(T arg);
+    public delegate TResult Func<out TResult>();
+    public delegate TResult Func<in T, out TResult>(T arg);
+    public delegate TResult Func<in T1, in T2, out TResult>(T1 arg1, T2 arg2);
+
+    public interface IDisposable
+    {
+        void Dispose();
+    }
+
+    public abstract class Attribute : Object { }
+
+    [AttributeUsage(AttributeTargets.All)]
+    public sealed class AttributeUsageAttribute : Attribute
+    {
+        public AttributeUsageAttribute(AttributeTargets validOn) { }
+        public bool AllowMultiple { get; set; }
+        public bool Inherited { get; set; }
+    }
+
+    public enum AttributeTargets
+    {
+        All = 0x7FFF,
+        Class = 4,
+        Struct = 8,
+        Method = 64,
+        Property = 128,
+        Field = 256,
+        Parameter = 2048
+    }
+
+    public sealed class ParamArrayAttribute : Attribute { }
+
+    public class Exception : Object
+    {
+        private string _message;
+        public Exception() { _message = ""; }
+        public Exception(string message) { _message = message; }
+        public string Message => _message;
+    }
+
+    public class SystemException : Exception
+    {
+        public SystemException() : base() { }
+        public SystemException(string message) : base(message) { }
+    }
+
+    public class InvalidOperationException : SystemException
+    {
+        public InvalidOperationException() : base() { }
+        public InvalidOperationException(string message) : base(message) { }
+    }
+
+    public class ArgumentException : SystemException
+    {
+        public ArgumentException() : base() { }
+        public ArgumentException(string message) : base(message) { }
+    }
+
+    public class ArgumentNullException : ArgumentException
+    {
+        public ArgumentNullException() : base() { }
+        public ArgumentNullException(string message) : base(message) { }
+    }
+
+    public class NullReferenceException : SystemException
+    {
+        public NullReferenceException() : base() { }
+    }
+
+    public class IndexOutOfRangeException : SystemException
+    {
+        public IndexOutOfRangeException() : base() { }
+    }
+
+    public class OperationCanceledException : SystemException
+    {
+        private System.Threading.CancellationToken _token;
+        public OperationCanceledException() : base() { }
+        public OperationCanceledException(System.Threading.CancellationToken token) : base()
+        {
+            _token = token;
+        }
+        public System.Threading.CancellationToken CancellationToken => _token;
+    }
+}
+
+namespace System.Collections.Generic
+{
+    public interface IEnumerator<out T> : IDisposable
+    {
+        T Current { get; }
+        bool MoveNext();
+    }
+
+    public interface IEnumerable<out T>
+    {
+        IEnumerator<T> GetEnumerator();
+    }
+
+    public class List<T> : IEnumerable<T>
+    {
+        private T[] _items;
+        private int _count;
+
+        public List()
+        {
+            _items = new T[4];
+            _count = 0;
+        }
+
+        public List(int capacity)
+        {
+            _items = new T[capacity > 0 ? capacity : 4];
+            _count = 0;
+        }
+
+        public int Count => _count;
+
+        public T this[int index]
+        {
+            get
+            {
+                if (index < 0 || index >= _count) throw new IndexOutOfRangeException();
+                return _items[index];
+            }
+            set
+            {
+                if (index < 0 || index >= _count) throw new IndexOutOfRangeException();
+                _items[index] = value;
+            }
+        }
+
+        public void Add(T item)
+        {
+            if (_count == _items.Length)
+            {
+                int newCap = _items.Length == 0 ? 4 : _items.Length * 2;
+                T[] next = new T[newCap];
+                for (int i = 0; i < _count; i++)
+                {
+                    next[i] = _items[i];
+                }
+                _items = next;
+            }
+            _items[_count] = item;
+            _count = _count + 1;
+        }
+
+        public void Clear()
+        {
+            _count = 0;
+        }
+
+        public Enumerator GetEnumerator() => new Enumerator(this);
+
+        IEnumerator<T> IEnumerable<T>.GetEnumerator() => new Enumerator(this);
+
+        public sealed class Enumerator : IEnumerator<T>
+        {
+            private readonly List<T> _list;
+            private int _index;
+
+            public Enumerator(List<T> list)
+            {
+                _list = list;
+                _index = -1;
+            }
+
+            public T Current => _list[_index];
+
+            public bool MoveNext()
+            {
+                int next = _index + 1;
+                if (next < _list._count)
+                {
+                    _index = next;
+                    return true;
+                }
+                return false;
+            }
+
+            public void Dispose() { }
+        }
+    }
+}
+
+namespace System.Threading
+{
+    public sealed class CancellationTokenSource : IDisposable
+    {
+        private static int _nextId = 1;
+        internal int _id;
+        internal bool _isCanceled;
+        private System.Collections.Generic.List<Action> _callbacks;
+
+        public CancellationTokenSource()
+        {
+            _id = _nextId;
+            _nextId = _nextId + 1;
+            _isCanceled = false;
+            _callbacks = null;
+        }
+
+        public bool IsCancellationRequested => _isCanceled;
+
+        public CancellationToken Token => new CancellationToken(this);
+
+        public void Cancel()
+        {
+            if (_isCanceled) return;
+            _isCanceled = true;
+            if (_callbacks != null)
+            {
+                int n = _callbacks.Count;
+                for (int i = 0; i < n; i++)
+                {
+                    _callbacks[i]();
+                }
+                _callbacks.Clear();
+            }
+        }
+
+        internal void Register(Action callback)
+        {
+            if (_isCanceled)
+            {
+                callback();
+                return;
+            }
+            if (_callbacks == null)
+            {
+                _callbacks = new System.Collections.Generic.List<Action>();
+            }
+            _callbacks.Add(callback);
+        }
+
+        public void Dispose() { }
+    }
+
+    public struct CancellationToken
+    {
+        private readonly CancellationTokenSource _source;
+
+        internal CancellationToken(CancellationTokenSource source)
+        {
+            _source = source;
+        }
+
+        public static CancellationToken None => new CancellationToken(null);
+
+        public bool IsCancellationRequested => _source != null && _source._isCanceled;
+
+        public int Identity => _source == null ? 0 : _source._id;
+
+        public void ThrowIfCancellationRequested()
+        {
+            if (IsCancellationRequested)
+            {
+                throw new OperationCanceledException(this);
+            }
+        }
+
+        internal void Register(Action callback)
+        {
+            if (_source != null)
+            {
+                _source.Register(callback);
+            }
+        }
+    }
+}
+
+namespace System.Runtime.CompilerServices
+{
+    public static class RuntimeHelpers
+    {
+        public static void InitializeArray(Array array, RuntimeFieldHandle fldHandle) { }
+    }
+
+    public interface INotifyCompletion
+    {
+        void OnCompleted(Action continuation);
+    }
+
+    public interface ICriticalNotifyCompletion : INotifyCompletion
+    {
+        void UnsafeOnCompleted(Action continuation);
+    }
+
+    public interface IAsyncStateMachine
+    {
+        void MoveNext();
+        void SetStateMachine(IAsyncStateMachine stateMachine);
+    }
+
+    public sealed class AsyncStateMachineAttribute : Attribute
+    {
+        public AsyncStateMachineAttribute(object stateMachineType) { }
+    }
+
+    public sealed class CompilerGeneratedAttribute : Attribute { }
+    public sealed class ExtensionAttribute : Attribute { }
+
+    public struct TaskAwaiter : ICriticalNotifyCompletion
+    {
+        private readonly System.Threading.Tasks.Task _task;
+        internal TaskAwaiter(System.Threading.Tasks.Task task) { _task = task; }
+        public bool IsCompleted => _task.IsCompleted;
+        public void OnCompleted(Action continuation) => _task.AddContinuation(continuation);
+        public void UnsafeOnCompleted(Action continuation) => _task.AddContinuation(continuation);
+        public void GetResult() => _task.ThrowIfFaulted();
+    }
+
+    public struct TaskAwaiter<TResult> : ICriticalNotifyCompletion
+    {
+        private readonly System.Threading.Tasks.Task<TResult> _task;
+        internal TaskAwaiter(System.Threading.Tasks.Task<TResult> task) { _task = task; }
+        public bool IsCompleted => _task.IsCompleted;
+        public void OnCompleted(Action continuation) => _task.AddContinuation(continuation);
+        public void UnsafeOnCompleted(Action continuation) => _task.AddContinuation(continuation);
+        public TResult GetResult() => _task.GetResultInternal();
+    }
+
+    public struct AsyncTaskMethodBuilder
+    {
+        private System.Threading.Tasks.Task _task;
+
+        public static AsyncTaskMethodBuilder Create()
+        {
+            AsyncTaskMethodBuilder b = default;
+            b._task = new System.Threading.Tasks.Task();
+            return b;
+        }
+
+        public System.Threading.Tasks.Task Task => _task;
+
+        public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine
+        {
+            stateMachine.MoveNext();
+        }
+
+        public void SetStateMachine(IAsyncStateMachine stateMachine) { }
+
+        public void SetResult()
+        {
+            _task.Complete();
+        }
+
+        public void SetException(Exception exception)
+        {
+            _task.Fault(exception);
+        }
+
+        public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+            where TAwaiter : INotifyCompletion
+            where TStateMachine : IAsyncStateMachine
+        {
+            if (_task._stateMachine == null) _task._stateMachine = stateMachine;
+            System.Threading.Tasks.Task t = _task;
+            awaiter.OnCompleted(() => t._stateMachine.MoveNext());
+        }
+
+        public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+            where TAwaiter : ICriticalNotifyCompletion
+            where TStateMachine : IAsyncStateMachine
+        {
+            if (_task._stateMachine == null) _task._stateMachine = stateMachine;
+            System.Threading.Tasks.Task t = _task;
+            awaiter.UnsafeOnCompleted(() => t._stateMachine.MoveNext());
+        }
+    }
+
+    public struct AsyncTaskMethodBuilder<TResult>
+    {
+        private System.Threading.Tasks.Task<TResult> _task;
+
+        public static AsyncTaskMethodBuilder<TResult> Create()
+        {
+            AsyncTaskMethodBuilder<TResult> b = default;
+            b._task = new System.Threading.Tasks.Task<TResult>();
+            return b;
+        }
+
+        public System.Threading.Tasks.Task<TResult> Task => _task;
+
+        public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine
+        {
+            stateMachine.MoveNext();
+        }
+
+        public void SetStateMachine(IAsyncStateMachine stateMachine) { }
+
+        public void SetResult(TResult result)
+        {
+            _task.CompleteResult(result);
+        }
+
+        public void SetException(Exception exception)
+        {
+            _task.Fault(exception);
+        }
+
+        public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+            where TAwaiter : INotifyCompletion
+            where TStateMachine : IAsyncStateMachine
+        {
+            if (_task._stateMachine == null) _task._stateMachine = stateMachine;
+            System.Threading.Tasks.Task<TResult> t = _task;
+            awaiter.OnCompleted(() => t._stateMachine.MoveNext());
+        }
+
+        public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+            where TAwaiter : ICriticalNotifyCompletion
+            where TStateMachine : IAsyncStateMachine
+        {
+            if (_task._stateMachine == null) _task._stateMachine = stateMachine;
+            System.Threading.Tasks.Task<TResult> t = _task;
+            awaiter.UnsafeOnCompleted(() => t._stateMachine.MoveNext());
+        }
+    }
+
+    public sealed class AsyncVoidBox
+    {
+        public IAsyncStateMachine StateMachine;
+    }
+
+    public struct AsyncVoidMethodBuilder
+    {
+        private AsyncVoidBox _box;
+        public static Exception LastUnhandledException;
+
+        public static AsyncVoidMethodBuilder Create()
+        {
+            AsyncVoidMethodBuilder b = default;
+            b._box = new AsyncVoidBox();
+            return b;
+        }
+
+        public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine
+        {
+            stateMachine.MoveNext();
+        }
+
+        public void SetStateMachine(IAsyncStateMachine stateMachine) { }
+        public void SetResult() { }
+        public void SetException(Exception exception)
+        {
+            LastUnhandledException = exception;
+        }
+
+        public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+            where TAwaiter : INotifyCompletion
+            where TStateMachine : IAsyncStateMachine
+        {
+            if (_box.StateMachine == null) _box.StateMachine = stateMachine;
+            AsyncVoidBox box = _box;
+            awaiter.OnCompleted(() => box.StateMachine.MoveNext());
+        }
+
+        public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+            where TAwaiter : ICriticalNotifyCompletion
+            where TStateMachine : IAsyncStateMachine
+        {
+            if (_box.StateMachine == null) _box.StateMachine = stateMachine;
+            AsyncVoidBox box = _box;
+            awaiter.UnsafeOnCompleted(() => box.StateMachine.MoveNext());
+        }
+    }
+}
+
+namespace System.Threading.Tasks
+{
+    public class Task
+    {
+        protected bool _completed;
+        protected Exception _exception;
+        private System.Collections.Generic.List<Action> _continuations;
+        internal System.Runtime.CompilerServices.IAsyncStateMachine _stateMachine;
+
+        public Task()
+        {
+            _completed = false;
+            _exception = null;
+            _continuations = null;
+        }
+
+        public bool IsCompleted => _completed;
+        public bool IsFaulted => _completed && _exception != null;
+        public Exception Exception => _exception;
+
+        internal void AddContinuation(Action continuation)
+        {
+            if (_completed)
+            {
+                continuation();
+                return;
+            }
+            if (_continuations == null)
+            {
+                _continuations = new System.Collections.Generic.List<Action>();
+            }
+            _continuations.Add(continuation);
+        }
+
+        internal void Complete()
+        {
+            if (_completed) return;
+            _completed = true;
+            RunContinuations();
+        }
+
+        internal void Fault(Exception ex)
+        {
+            if (_completed) return;
+            _exception = ex;
+            _completed = true;
+            RunContinuations();
+        }
+
+        protected void RunContinuations()
+        {
+            if (_continuations == null) return;
+            int n = _continuations.Count;
+            for (int i = 0; i < n; i++)
+            {
+                _continuations[i]();
+            }
+            _continuations.Clear();
+        }
+
+        internal void ThrowIfFaulted()
+        {
+            if (_exception != null)
+            {
+                throw _exception;
+            }
+        }
+
+        public System.Runtime.CompilerServices.TaskAwaiter GetAwaiter()
+        {
+            return new System.Runtime.CompilerServices.TaskAwaiter(this);
+        }
+
+        public static Task DelayTicks(int ticks, System.Threading.CancellationToken token = default)
+        {
+            return AvidScript.AvidScheduler.DelayTicks(ticks, token);
+        }
+    }
+
+    public class Task<TResult> : Task
+    {
+        private TResult _result;
+
+        public Task() : base() { }
+
+        public TResult Result => GetResultInternal();
+
+        internal void CompleteResult(TResult result)
+        {
+            if (_completed) return;
+            _result = result;
+            _completed = true;
+            RunContinuations();
+        }
+
+        internal TResult GetResultInternal()
+        {
+            ThrowIfFaulted();
+            return _result;
+        }
+
+        public new System.Runtime.CompilerServices.TaskAwaiter<TResult> GetAwaiter()
+        {
+            return new System.Runtime.CompilerServices.TaskAwaiter<TResult>(this);
+        }
+
+        public static Task<TResult> FromResult(TResult value)
+        {
+            Task<TResult> t = new Task<TResult>();
+            t.CompleteResult(value);
+            return t;
+        }
+    }
+}
+
+namespace AvidScript
+{
+    public sealed class AvidExportAttribute : System.Attribute
+    {
+        public string Name { get; }
+        public AvidExportAttribute(string name) { Name = name; }
+    }
+
+    public sealed class AvidImportAttribute : System.Attribute
+    {
+        public string Module { get; }
+        public string Name { get; }
+        public AvidImportAttribute(string module, string name) { Module = module; Name = name; }
+    }
+
+    public sealed class UClassAttribute : System.Attribute
+    {
+        public bool Blueprintable { get; set; }
+        public bool BlueprintType { get; set; }
+    }
+
+    public sealed class UPropertyAttribute : System.Attribute
+    {
+        public bool EditAnywhere { get; set; }
+        public bool BlueprintReadWrite { get; set; }
+        public bool BlueprintReadOnly { get; set; }
+        public string Category { get; set; }
+        public string ReplicatedUsing { get; set; }
+    }
+
+    public sealed class UFunctionAttribute : System.Attribute
+    {
+        public bool BlueprintCallable { get; set; }
+        public bool BlueprintPure { get; set; }
+        public bool BlueprintNativeEvent { get; set; }
+        public bool Server { get; set; }
+        public bool Client { get; set; }
+        public bool NetMulticast { get; set; }
+        public bool Reliable { get; set; }
+        public string Category { get; set; }
+    }
+
+    public class AvidActor
+    {
+        public long NativeHandle;
+    }
+
+    internal sealed class PendingTimer
+    {
+        public int RemainingTicks;
+        public System.Threading.Tasks.Task Task;
+        public System.Threading.CancellationToken Token;
+    }
+
+    public static class AvidScheduler
+    {
+        private static System.Collections.Generic.List<PendingTimer> _timers;
+
+        public static System.Threading.Tasks.Task DelayTicks(int ticks, System.Threading.CancellationToken token)
+        {
+            System.Threading.Tasks.Task task = new System.Threading.Tasks.Task();
+            if (token.IsCancellationRequested)
+            {
+                task.Fault(new System.OperationCanceledException(token));
+                return task;
+            }
+            if (ticks <= 0)
+            {
+                task.Complete();
+                return task;
+            }
+            PendingTimer entry = new PendingTimer();
+            entry.RemainingTicks = ticks;
+            entry.Task = task;
+            entry.Token = token;
+            token.Register(() =>
+            {
+                if (!task.IsCompleted)
+                {
+                    task.Fault(new System.OperationCanceledException(token));
+                }
+            });
+            if (_timers == null)
+            {
+                _timers = new System.Collections.Generic.List<PendingTimer>();
+            }
+            _timers.Add(entry);
+            return task;
+        }
+
+        public static int PumpTick()
+        {
+            if (_timers == null || _timers.Count == 0) return 0;
+            System.Collections.Generic.List<PendingTimer> current = _timers;
+            _timers = new System.Collections.Generic.List<PendingTimer>();
+            int completed = 0;
+            int n = current.Count;
+            for (int i = 0; i < n; i++)
+            {
+                PendingTimer entry = current[i];
+                if (entry.Task.IsCompleted) continue;
+                if (entry.Token.IsCancellationRequested)
+                {
+                    entry.Task.Fault(new System.OperationCanceledException(entry.Token));
+                    completed = completed + 1;
+                    continue;
+                }
+                entry.RemainingTicks = entry.RemainingTicks - 1;
+                if (entry.RemainingTicks <= 0)
+                {
+                    entry.Task.Complete();
+                    completed = completed + 1;
+                }
+                else
+                {
+                    _timers.Add(entry);
+                }
+            }
+            return completed;
+        }
+
+        public static int PendingCount => _timers == null ? 0 : _timers.Count;
+    }
+}
+""";
+}
