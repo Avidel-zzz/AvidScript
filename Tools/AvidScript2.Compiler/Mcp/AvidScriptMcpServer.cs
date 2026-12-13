@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using AvidScript2.Compiler.Daemon;
 using AvidScript2.Compiler.MockUe;
+using AvidScript2.Compiler.Wit;
 
 namespace AvidScript2.Compiler.Mcp;
 
@@ -167,6 +168,20 @@ public sealed class AvidScriptMcpServer
             return JsonSerializer.Serialize(runRes);
         }
 
+        if (toolName == "avidscript_wit_generate")
+        {
+            string witSource = args.GetProperty("wit_source").GetString() ?? "";
+            string ns = args.TryGetProperty("namespace", out var nsEl) ? (nsEl.GetString() ?? "AvidScript.Wit") : "AvidScript.Wit";
+            var doc = WitBindingGenerator.Parse(witSource);
+            return JsonSerializer.Serialize(new
+            {
+                ok = true,
+                document = doc,
+                csharp_bindings = WitBindingGenerator.GenerateCSharpBindings(doc, ns),
+                rust_skeleton = WitBindingGenerator.GenerateRustSkeleton(doc)
+            });
+        }
+
         // Live UE 5.8 Editor loopback HTTP bridge tools
         string ueTool = toolName switch
         {
@@ -317,6 +332,21 @@ public sealed class AvidScriptMcpServer
             name = "avidscript_runtime_inspect",
             description = "Inspect live loaded AvidScript 2.0 modules, dynamic UClasses, ObjectRegistry handle count, and last runtime error in UE 5.8 Editor.",
             inputSchema = new { type = "object", properties = new { } }
+        },
+        new
+        {
+            name = "avidscript_wit_generate",
+            description = "Parse a standard WebAssembly Interface Types (WIT) contract and generate strongly-typed AvidScript 2.0 C# bindings and matching Rust component skeleton.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    wit_source = new { type = "string", description = "Standard WIT interface definition text" },
+                    @namespace = new { type = "string", description = "Optional C# namespace (default AvidScript.Wit)" }
+                },
+                required = new[] { "wit_source" }
+            }
         }
     };
 }

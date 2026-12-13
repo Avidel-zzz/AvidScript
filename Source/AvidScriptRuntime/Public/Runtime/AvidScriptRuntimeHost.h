@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AvidScriptWasmComponent.h"
 #include "Debugging/AvidScriptDebugController.h"
 #include "DynamicTypes/AvidScriptDynamicClass.h"
 #include "Reflection/AvidScriptReflectionBridge.h"
@@ -11,6 +12,22 @@
 class FAvidScriptWasmEngine;
 class FAvidScriptWasmInstance;
 class FAvidScriptWasmModule;
+
+struct FAvidScriptWitFuncBinding
+{
+	FString FunctionName;
+	TArray<EAvidScriptWitValKind> ParamKinds;
+	bool bHasReturn = false;
+	EAvidScriptWitValKind ReturnKind = EAvidScriptWitValKind::S32;
+};
+
+struct FAvidScriptWitComponentReloadResult
+{
+	bool bSucceeded = false;
+	FString ComponentId;
+	FString InterfaceName;
+	double LoadAndInstantiateMs = 0.0;
+};
 
 struct FAvidScriptModuleReloadResult
 {
@@ -35,6 +52,7 @@ class AVIDSCRIPTRUNTIME_API FAvidScriptRuntimeHost
 {
 public:
 	struct FLoadedModule;
+	struct FLoadedWitComponent;
 
 	FAvidScriptRuntimeHost();
 	~FAvidScriptRuntimeHost();
@@ -49,6 +67,16 @@ public:
 		TConstArrayView<uint8> WasmBytes,
 		FAvidScriptModuleReloadResult& OutResult,
 		FString& OutError);
+
+	bool LoadOrReloadWitComponent(
+		const FString& ComponentId,
+		const FString& InterfaceName,
+		TConstArrayView<uint8> ComponentBytes,
+		TConstArrayView<FAvidScriptWitFuncBinding> ExportedFuncs,
+		FAvidScriptWitComponentReloadResult& OutResult,
+		FString& OutError);
+
+	bool UnloadWitComponent(const FString& ComponentId);
 
 	bool PumpAsyncTicks(const FString& ModuleId, int32& OutCompletedCount, FString& OutError);
 	int32 PumpAllModulesFrame(float DeltaSeconds);
@@ -88,6 +116,7 @@ private:
 	FAvidScriptReflectionBridge ReflectionBridge;
 	FAvidScriptDebugController DebugController;
 	TMap<FString, TSharedPtr<FLoadedModule>> LoadedModules;
+	TMap<FString, TSharedPtr<FLoadedWitComponent>> LoadedWitComponents;
 	FString LastRuntimeError;
 	uint64 DefaultEpochDeadline = 100000;
 };

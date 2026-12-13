@@ -87,6 +87,15 @@ struct FAvidScriptRuntimeHost::FLoadedModule
 	TArray<FName> RegisteredClassNames;
 };
 
+struct FAvidScriptRuntimeHost::FLoadedWitComponent
+{
+	FString ComponentId;
+	FString InterfaceName;
+	TSharedPtr<FAvidScriptWasmComponent> CompiledComponent;
+	TUniquePtr<FAvidScriptWasmComponentInstance> ActiveInstance;
+	TArray<FAvidScriptWitFuncBinding> Bindings;
+};
+
 FAvidScriptRuntimeHost::FAvidScriptRuntimeHost()
 	: ReflectionBridge(ObjectRegistry)
 {
@@ -762,6 +771,100 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			DebugController.OnExit(Args[0].As.I32);
 			return true;
 		});
+
+	// --- Native WASM Component Model (WIT) Polyglot Interop Bridges ---
+	auto WitToWasmKind = [](EAvidScriptWitValKind Kind) -> K
+	{
+		switch (Kind)
+		{
+		case EAvidScriptWitValKind::Bool:
+		case EAvidScriptWitValKind::S32:
+		case EAvidScriptWitValKind::U32: return K::I32;
+		case EAvidScriptWitValKind::S64:
+		case EAvidScriptWitValKind::U64: return K::I64;
+		case EAvidScriptWitValKind::F32: return K::F32;
+		case EAvidScriptWitValKind::F64: return K::F64;
+		default: return K::I32;
+		}
+	};
+
+	for (const TPair<FString, TSharedPtr<FLoadedWitComponent>>& CompPair : LoadedWitComponents)
+	{
+		const TSharedPtr<FLoadedWitComponent>& Comp = CompPair.Value;
+		if (!Comp.IsValid()) continue;
+		const FString ImportModName = TEXT("wit:") + Comp->InterfaceName;
+		const TWeakPtr<FLoadedWitComponent> WeakComp = Comp;
+		const FString ExportIface = Comp->InterfaceName;
+
+		for (const FAvidScriptWitFuncBinding& Binding : Comp->Bindings)
+		{
+			TArray<K> ParamWasmKinds;
+			ParamWasmKinds.Reserve(Binding.ParamKinds.Num());
+			for (const EAvidScriptWitValKind PK : Binding.ParamKinds)
+			{
+				ParamWasmKinds.Add(WitToWasmKind(PK));
+			}
+			TArray<K> ResultWasmKinds;
+			if (Binding.bHasReturn)
+			{
+				ResultWasmKinds.Add(WitToWasmKind(Binding.ReturnKind));
+			}
+
+			FAvidScriptWitFuncBinding CapturedBinding = Binding;
+			AddModuleImport(*ImportModName, *Binding.FunctionName, MoveTemp(ParamWasmKinds), MoveTemp(ResultWasmKinds),
+				[this, WeakComp, ExportIface, CapturedBinding](
+					FAvidScriptWasmCallContext&,
+					TConstArrayView<FAvidScriptWasmValue> Args,
+					TArrayView<FAvidScriptWasmValue> Res,
+					FString& Trap) -> bool
+				{
+					TSharedPtr<FLoadedWitComponent> LiveComp = WeakComp.Pin();
+					if (!LiveComp.IsValid() || !LiveComp->ActiveInstance.IsValid())
+					{
+						Trap = FString::Printf(TEXT("WIT component for '%s/%s' is unloaded."), *ExportIface, *CapturedBinding.FunctionName);
+						return false;
+					}
+					TArray<FAvidScriptWitValue, TInlineAllocator<8>> WitArgs;
+					WitArgs.Reserve(Args.Num());
+					for (int32 i = 0; i < Args.Num() && i < CapturedBinding.ParamKinds.Num(); ++i)
+					{
+						switch (CapturedBinding.ParamKinds[i])
+						{
+						case EAvidScriptWitValKind::Bool: WitArgs.Add(FAvidScriptWitValue::MakeBool(Args[i].As.I32 != 0)); break;
+						case EAvidScriptWitValKind::S32:  WitArgs.Add(FAvidScriptWitValue::MakeS32(Args[i].As.I32)); break;
+						case EAvidScriptWitValKind::U32:  WitArgs.Add(FAvidScriptWitValue::MakeU32(static_cast<uint32>(Args[i].As.I32))); break;
+						case EAvidScriptWitValKind::S64:  WitArgs.Add(FAvidScriptWitValue::MakeS64(Args[i].As.I64)); break;
+						case EAvidScriptWitValKind::U64:  WitArgs.Add(FAvidScriptWitValue::MakeU64(static_cast<uint64>(Args[i].As.I64))); break;
+						case EAvidScriptWitValKind::F32:  WitArgs.Add(FAvidScriptWitValue::MakeF32(Args[i].As.F32)); break;
+						case EAvidScriptWitValKind::F64:  WitArgs.Add(FAvidScriptWitValue::MakeF64(Args[i].As.F64)); break;
+						default: break;
+						}
+					}
+
+					LiveComp->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
+					TArray<FAvidScriptWitValue> WitResults;
+					if (!LiveComp->ActiveInstance->CallFunction(ExportIface, CapturedBinding.FunctionName, WitArgs, WitResults, Trap))
+					{
+						return false;
+					}
+					if (CapturedBinding.bHasReturn && WitResults.Num() == 1 && Res.Num() == 1)
+					{
+						switch (CapturedBinding.ReturnKind)
+						{
+						case EAvidScriptWitValKind::Bool: Res[0] = FAvidScriptWasmValue::MakeI32(WitResults[0].BoolVal ? 1 : 0); break;
+						case EAvidScriptWitValKind::S32:  Res[0] = FAvidScriptWasmValue::MakeI32(WitResults[0].S32Val); break;
+						case EAvidScriptWitValKind::U32:  Res[0] = FAvidScriptWasmValue::MakeI32(static_cast<int32>(WitResults[0].U32Val)); break;
+						case EAvidScriptWitValKind::S64:  Res[0] = FAvidScriptWasmValue::MakeI64(WitResults[0].S64Val); break;
+						case EAvidScriptWitValKind::U64:  Res[0] = FAvidScriptWasmValue::MakeI64(static_cast<int64>(WitResults[0].U64Val)); break;
+						case EAvidScriptWitValKind::F32:  Res[0] = FAvidScriptWasmValue::MakeF32(WitResults[0].F32Val); break;
+						case EAvidScriptWitValKind::F64:  Res[0] = FAvidScriptWasmValue::MakeF64(WitResults[0].F64Val); break;
+						default: break;
+						}
+					}
+					return true;
+				});
+		}
+	}
 }
 
 void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
@@ -1137,6 +1240,70 @@ bool FAvidScriptRuntimeHost::LoadOrReloadModule(
 	return true;
 }
 
+bool FAvidScriptRuntimeHost::LoadOrReloadWitComponent(
+	const FString& ComponentId,
+	const FString& InterfaceName,
+	TConstArrayView<uint8> ComponentBytes,
+	TConstArrayView<FAvidScriptWitFuncBinding> ExportedFuncs,
+	FAvidScriptWitComponentReloadResult& OutResult,
+	FString& OutError)
+{
+	OutResult = FAvidScriptWitComponentReloadResult();
+	OutResult.ComponentId = ComponentId;
+	OutResult.InterfaceName = InterfaceName;
+	OutError.Reset();
+
+	const double StartTime = FPlatformTime::Seconds();
+	if (!Initialize(OutError))
+	{
+		return false;
+	}
+
+	TSharedPtr<FAvidScriptWasmComponent> CandidateComp = FAvidScriptWasmComponent::Compile(
+		WasmEngine.ToSharedRef(),
+		ComponentBytes,
+		OutError);
+	if (!CandidateComp.IsValid())
+	{
+		return false;
+	}
+
+	TUniquePtr<FAvidScriptWasmComponentInstance> CandidateInst = FAvidScriptWasmComponentInstance::Instantiate(
+		CandidateComp.ToSharedRef(),
+		DefaultEpochDeadline,
+		OutError);
+	if (!CandidateInst.IsValid())
+	{
+		return false;
+	}
+
+	TSharedPtr<FLoadedWitComponent> Slot;
+	if (TSharedPtr<FLoadedWitComponent>* Existing = LoadedWitComponents.Find(ComponentId))
+	{
+		Slot = *Existing;
+	}
+	else
+	{
+		Slot = MakeShared<FLoadedWitComponent>();
+		Slot->ComponentId = ComponentId;
+		LoadedWitComponents.Add(ComponentId, Slot);
+	}
+
+	Slot->InterfaceName = InterfaceName;
+	Slot->CompiledComponent = CandidateComp;
+	Slot->ActiveInstance = MoveTemp(CandidateInst);
+	Slot->Bindings = TArray<FAvidScriptWitFuncBinding>(ExportedFuncs.GetData(), ExportedFuncs.Num());
+
+	OutResult.bSucceeded = true;
+	OutResult.LoadAndInstantiateMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
+	return true;
+}
+
+bool FAvidScriptRuntimeHost::UnloadWitComponent(const FString& ComponentId)
+{
+	return LoadedWitComponents.Remove(ComponentId) > 0;
+}
+
 bool FAvidScriptRuntimeHost::PumpAsyncTicks(const FString& ModuleId, int32& OutCompletedCount, FString& OutError)
 {
 	OutCompletedCount = 0;
@@ -1394,6 +1561,7 @@ void FAvidScriptRuntimeHost::Shutdown()
 	{
 		UnloadModule(Id);
 	}
+	LoadedWitComponents.Reset();
 	DebugController.ClearDebugMap();
 	DebugController.ClearBreakpoints();
 	DebugController.ResetCallStack();

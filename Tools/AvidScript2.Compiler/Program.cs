@@ -3,6 +3,7 @@ using AvidScript2.Compiler.Daemon;
 using AvidScript2.Compiler.Dap;
 using AvidScript2.Compiler.Mcp;
 using AvidScript2.Compiler.MockUe;
+using AvidScript2.Compiler.Wit;
 
 namespace AvidScript2.Compiler;
 
@@ -63,6 +64,22 @@ public static class Program
         {
             var dap = new AvidScriptDapServer(service);
             return dap.RunStdioLoop(Console.OpenStandardInput(), Console.OpenStandardOutput());
+        }
+
+        if (args.Length >= 2 && args[0] == "wit-gen")
+        {
+            string witText = File.ReadAllText(args[1]);
+            var doc = WitBindingGenerator.Parse(witText);
+            string csCode = WitBindingGenerator.GenerateCSharpBindings(doc);
+            string rsCode = WitBindingGenerator.GenerateRustSkeleton(doc);
+            if (args.Length >= 3)
+            {
+                string outCs = Path.GetFullPath(args[2]);
+                Directory.CreateDirectory(Path.GetDirectoryName(outCs)!);
+                File.WriteAllText(outCs, csCode);
+            }
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = true, document = doc, csharp = csCode, rust = rsCode }, new JsonSerializerOptions { WriteIndented = true }));
+            return 0;
         }
 
         if (args.Length >= 1 && args[0] == "mcp")

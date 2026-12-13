@@ -1,0 +1,9 @@
+package avid:ballistics@1.0.0;
+
+/// High-throughput deterministic combat & ballistics compute interface shared between
+/// AvidScript 2.0 C# gameplay actors and Rust/Component-Model compute modules.
+interface math {
+    compute-damage: func(base-damage: f32, armor: f32, crit-mult: f32) -> f32;
+    ballistic-height: func(v0: f64, sin-angle: f64, time-sec: f64, gravity: f64) -> f64;
+    pack-hit-code: func(zone: s32, is-crit: bool) -> s32;
+}

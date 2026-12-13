@@ -62,6 +62,7 @@ struct FAvidScriptWasmEngineConfig
 	bool bEnableExceptions = true;
 	bool bEnableTailCall = true;
 	bool bEnableEpochInterruption = true;
+	bool bEnableComponentModel = true;
 	bool bOptimizeForSpeed = false;
 };
 

@@ -662,6 +662,67 @@ public static class DapDemo
             Console.WriteLine("  [PASS] 11. Portable PDB Source Map + Standard DAP Debugger (Breakpoints, 3-Frame Stack, StepIn/Out)");
         }
 
+        // =========================================================================
+        // Suite 12: WASM Component Model (WIT) Binding Generator (C# + Rust) & Compilation
+        // =========================================================================
+        const string sampleWit = """
+            package avid:ballistics@1.0.0;
+            // Shared combat math WIT contract
+            interface math {
+                compute-damage: func(base-damage: f32, armor: f32, crit-mult: f32) -> f32;
+                ballistic-height: func(v0: f64, sin-angle: f64, time-sec: f64, gravity: f64) -> f64;
+                pack-hit-code: func(zone: s32, is-crit: bool) -> s32;
+            }
+            """;
+        var witDoc = AvidScript2.Compiler.Wit.WitBindingGenerator.Parse(sampleWit);
+        AssertTrue("12. WIT package parsed", witDoc.Package == "avid:ballistics", witDoc.Package);
+        AssertEqual("12. WIT interface count", 1, witDoc.Interfaces.Count);
+        AssertEqual("12. WIT function count", 3, witDoc.Interfaces[0].Functions.Count);
+        string witCSharp = AvidScript2.Compiler.Wit.WitBindingGenerator.GenerateCSharpBindings(witDoc);
+        string witRust = AvidScript2.Compiler.Wit.WitBindingGenerator.GenerateRustSkeleton(witDoc);
+        AssertTrue("12. WIT C# binding has [AvidImport]", witCSharp.Contains("[AvidImport(\"wit:avid:ballistics/math\", \"compute-damage\")]"), witCSharp);
+        AssertTrue("12. WIT Rust skeleton has #[no_mangle] compute_damage", witRust.Contains("pub extern \"C\" fn compute_damage(base_damage: f32, armor: f32, crit_mult: f32) -> f32"), witRust);
+
+        // Compile C# gameplay code calling generated WIT bindings into real WasmGC binary
+        const string witConsumerCs = """
+            using AvidScript;
+            using AvidScript.Wit;
+
+            public static class WitCaller
+            {
+                [AvidExport("call_wit_damage")]
+                public static float CallDamage(float dmg, float armor)
+                    => MathComponent.ComputeDamage(dmg, armor, 2.0f);
+
+                [AvidExport("call_wit_pack")]
+                public static int CallPack(int zone, bool crit)
+                    => MathComponent.PackHitCode(zone, crit);
+            }
+            """;
+        var witCompile = compiler.Compile(new Dictionary<string, string>
+        {
+            ["BallisticsWit.g.cs"] = witCSharp,
+            ["WitCaller.cs"] = witConsumerCs
+        });
+        AssertTrue("12. C# calling WIT bindings compiles to WasmGC", witCompile.Success && witCompile.WasmBytes != null);
+        // Verify the emitted WASM binary contains the exact UTF-8 import module "wit:avid:ballistics/math"
+        string wasmAscii = System.Text.Encoding.UTF8.GetString(witCompile.WasmBytes!);
+        AssertTrue("12. WASM binary imports wit:avid:ballistics/math", wasmAscii.Contains("wit:avid:ballistics/math") && wasmAscii.Contains("compute-damage"));
+
+        // Verify MCP avidscript_wit_generate tool
+        var mcpWit = new AvidScript2.Compiler.Mcp.AvidScriptMcpServer(compiler, "http://127.0.0.1:19999");
+        string mcpWitReq = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 12,
+            method = "tools/call",
+            @params = new { name = "avidscript_wit_generate", arguments = new { wit_source = sampleWit } }
+        });
+        string? mcpWitResp = mcpWit.HandleJsonRpcLine(mcpWitReq);
+        AssertTrue("12. MCP avidscript_wit_generate returns C# and Rust bindings",
+            mcpWitResp != null && mcpWitResp.Contains("MathComponent") && mcpWitResp.Contains("compute_damage"));
+        Console.WriteLine("  [PASS] 12. WIT Parser, C#/Rust Binding Codegen, WasmGC Import Emission & MCP Tool");
+
         Console.WriteLine($"AvidScript2.Compiler tests: {_passed}/{_total} passed");
         return 0;
     }

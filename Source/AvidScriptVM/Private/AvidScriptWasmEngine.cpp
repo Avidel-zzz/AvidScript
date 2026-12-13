@@ -1,4 +1,5 @@
 #include "AvidScriptWasmEngine.h"
+#include "AvidScriptWasmEngineInternal.h"
 
 #include "AvidScriptHash.h"
 #include "HAL/CriticalSection.h"
@@ -8,18 +9,8 @@
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
 
-#ifndef AVIDSCRIPT_WITH_WASMTIME
-#define AVIDSCRIPT_WITH_WASMTIME 0
-#endif
-
 #ifndef AVIDSCRIPT_WASMTIME_DLL_SHA256
 #define AVIDSCRIPT_WASMTIME_DLL_SHA256 "unavailable"
-#endif
-
-#if AVIDSCRIPT_WITH_WASMTIME
-THIRD_PARTY_INCLUDES_START
-#include <wasmtime.h>
-THIRD_PARTY_INCLUDES_END
 #endif
 
 namespace AvidScriptWasmEnginePrivate
@@ -287,20 +278,25 @@ void FinalizeHostImportTrampolineData(void* Env)
 #endif
 } // namespace AvidScriptWasmEnginePrivate
 
-struct FAvidScriptWasmEngine::FImpl
+namespace AvidScriptWasmInternal
 {
 #if AVIDSCRIPT_WITH_WASMTIME
-	wasm_engine_t* Engine = nullptr;
-	~FImpl()
-	{
-		if (Engine != nullptr)
-		{
-			wasm_engine_delete(Engine);
-			Engine = nullptr;
-		}
-	}
+bool EnsureWasmtimeRuntimeLoaded(FString& OutError)
+{
+	return AvidScriptWasmEnginePrivate::EnsureWasmtimeRuntimeLoaded(OutError);
+}
+
+FString ConsumeWasmtimeError(wasmtime_error_t* Error)
+{
+	return AvidScriptWasmEnginePrivate::ConsumeWasmtimeError(Error);
+}
+
+FString ConsumeWasmTrap(wasm_trap_t* Trap)
+{
+	return AvidScriptWasmEnginePrivate::ConsumeWasmTrap(Trap);
+}
 #endif
-};
+}
 
 struct FAvidScriptWasmModule::FImpl
 {
@@ -371,6 +367,9 @@ TSharedPtr<FAvidScriptWasmEngine> FAvidScriptWasmEngine::Create(
 	wasmtime_config_wasm_exceptions_set(WasmConfig, Config.bEnableExceptions);
 	wasmtime_config_wasm_tail_call_set(WasmConfig, Config.bEnableTailCall);
 	wasmtime_config_epoch_interruption_set(WasmConfig, Config.bEnableEpochInterruption);
+#ifdef WASMTIME_FEATURE_COMPONENT_MODEL
+	wasmtime_config_wasm_component_model_set(WasmConfig, Config.bEnableComponentModel);
+#endif
 
 	wasm_engine_t* RawEngine = wasm_engine_new_with_config(WasmConfig);
 	if (RawEngine == nullptr)
