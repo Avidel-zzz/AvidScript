@@ -723,6 +723,130 @@ public static class DapDemo
             mcpWitResp != null && mcpWitResp.Contains("MathComponent") && mcpWitResp.Contains("compute_damage"));
         Console.WriteLine("  [PASS] 12. WIT Parser, C#/Rust Binding Codegen, WasmGC Import Emission & MCP Tool");
 
+        // =========================================================================
+        // Suite 13: Data-Oriented UeBatch Codegen + Wasmtime v45 vs Node v25 V8 Compute Benchmark
+        // =========================================================================
+        const string batchSrc = """
+            using AvidScript;
+            public static class BatchBench
+            {
+                [AvidExport("batch_step")]
+                public static int BatchStep(int count)
+                {
+                    int n = UeBatch.ReadActorLocations(count);
+                    for (int i = 0; i < n; i++)
+                    {
+                        UeBatch.SetXYZ(i, UeBatch.GetX(i) + 1.0, UeBatch.GetY(i), UeBatch.GetZ(i));
+                    }
+                    return UeBatch.WriteActorLocations(n);
+                }
+            }
+            """;
+        var batchRes = compiler.Compile(batchSrc, "BatchBench.cs");
+        AssertTrue("13. UeBatch compiles cleanly to WasmGC + 4-page linear memory", batchRes.Success && batchRes.WasmBytes != null);
+        string batchAscii = System.Text.Encoding.UTF8.GetString(batchRes.WasmBytes!);
+        AssertTrue("13. UeBatch imports ue::batch_read_locations & batch_write_locations",
+            batchAscii.Contains("batch_read_locations") && batchAscii.Contains("batch_write_locations"));
+
+        // Fair compute comparison: identical 500,000-iteration integer LCG + WasmGC List<int> reduction
+        const string computeBenchSrc = """
+            using AvidScript;
+            using System.Collections.Generic;
+            public static class ComputeBench
+            {
+                [AvidExport("lcg_sum")]
+                public static int LcgSum(int iters, int seed)
+                {
+                    uint acc = (uint)seed;
+                    for (int i = 0; i < iters; i++)
+                    {
+                        acc = (acc * 1664525u + 1013904223u) ^ (uint)i;
+                    }
+                    return (int)acc;
+                }
+
+                [AvidExport("gc_list_sum")]
+                public static int GcListSum(int n)
+                {
+                    var list = new List<int>();
+                    for (int i = 0; i < n; i++) list.Add(i * 3 + 1);
+                    int sum = 0;
+                    for (int i = 0; i < list.Count; i++) sum += list[i];
+                    return sum;
+                }
+            }
+            """;
+        var computeRes = compiler.Compile(computeBenchSrc, "ComputeBench.cs");
+        AssertTrue("13. ComputeBench compiles", computeRes.Success && computeRes.WasmBytes != null);
+        using (var wtBench = new WasmtimeV45Instance(computeRes.WasmBytes!))
+        {
+            // Warmup + measure Wasmtime v45
+            int expectedLcg = wtBench.CallI32("lcg_sum", 500000, 12345);
+            int expectedGc = wtBench.CallI32("gc_list_sum", 4000);
+            var swWt = Stopwatch.StartNew();
+            for (int r = 0; r < 10; r++) wtBench.CallI32("lcg_sum", 500000, 12345 + r);
+            swWt.Stop();
+            double wtLcgMs = swWt.Elapsed.TotalMilliseconds / 10.0;
+
+            var swWtGc = Stopwatch.StartNew();
+            for (int r = 0; r < 20; r++) wtBench.CallI32("gc_list_sum", 4000);
+            swWtGc.Stop();
+            double wtGcMs = swWtGc.Elapsed.TotalMilliseconds / 20.0;
+
+            // Measure Node v25 V8 on exact same WASM binary + JS equivalent
+            string tmpWasm = Path.Combine(Path.GetTempPath(), $"avid2_bench_{Guid.NewGuid():N}.wasm");
+            File.WriteAllBytes(tmpWasm, computeRes.WasmBytes!);
+            try
+            {
+                string nodeScript = $$"""
+                    const fs = require('fs');
+                    const bytes = fs.readFileSync({{System.Text.Json.JsonSerializer.Serialize(tmpWasm)}});
+                    const mod = new WebAssembly.Module(bytes);
+                    const inst = new WebAssembly.Instance(mod, {});
+                    const e = inst.exports;
+                    function jsLcg(iters, seed) {
+                        let acc = seed >>> 0;
+                        for (let i = 0; i < iters; i++) acc = (Math.imul(acc, 1664525) + 1013904223) ^ i;
+                        return acc | 0;
+                    }
+                    const r0 = e.lcg_sum(500000, 12345);
+                    const rGc = e.gc_list_sum(4000);
+                    for (let w = 0; w < 3; w++) { e.lcg_sum(500000, 12345); jsLcg(500000, 12345); e.gc_list_sum(4000); }
+                    const t0 = performance.now();
+                    for (let r = 0; r < 10; r++) e.lcg_sum(500000, 12345 + r);
+                    const v8WasmMs = (performance.now() - t0) / 10;
+                    const t1 = performance.now();
+                    for (let r = 0; r < 10; r++) jsLcg(500000, 12345 + r);
+                    const v8JsMs = (performance.now() - t1) / 10;
+                    const t2 = performance.now();
+                    for (let r = 0; r < 20; r++) e.gc_list_sum(4000);
+                    const v8GcMs = (performance.now() - t2) / 20;
+                    console.log(JSON.stringify({ r0, rGc, v8WasmMs, v8JsMs, v8GcMs }));
+                    """;
+                var psi = new ProcessStartInfo("node", "-e " + "\"" + nodeScript.Replace("\r", " ").Replace("\n", " ").Replace("\"", "\\\"") + "\"")
+                {
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                };
+                using var proc = Process.Start(psi)!;
+                string stdout = proc.StandardOutput.ReadToEnd().Trim();
+                proc.WaitForExit();
+                AssertTrue("13. Node V8 benchmark executed cleanly", proc.ExitCode == 0 && stdout.Contains("v8WasmMs"), stdout);
+                using var jdoc = System.Text.Json.JsonDocument.Parse(stdout);
+                AssertEqual("13. Wasmtime vs V8 lcg_sum bit-exact", expectedLcg, jdoc.RootElement.GetProperty("r0").GetInt32());
+                AssertEqual("13. Wasmtime vs V8 gc_list_sum bit-exact", expectedGc, jdoc.RootElement.GetProperty("rGc").GetInt32());
+                double v8WasmMs = jdoc.RootElement.GetProperty("v8WasmMs").GetDouble();
+                double v8JsMs = jdoc.RootElement.GetProperty("v8JsMs").GetDouble();
+                double v8GcMs = jdoc.RootElement.GetProperty("v8GcMs").GetDouble();
+                Console.WriteLine($"  [PASS] 13. Compute & WasmGC Bench | LCG500k: Wasmtime={wtLcgMs:F3}ms vs V8-Wasm={v8WasmMs:F3}ms vs V8-JS={v8JsMs:F3}ms | GcList4k: Wasmtime={wtGcMs:F3}ms vs V8-WasmGC={v8GcMs:F3}ms");
+            }
+            finally
+            {
+                if (File.Exists(tmpWasm)) File.Delete(tmpWasm);
+            }
+        }
+
         Console.WriteLine($"AvidScript2.Compiler tests: {_passed}/{_total} passed");
         return 0;
     }

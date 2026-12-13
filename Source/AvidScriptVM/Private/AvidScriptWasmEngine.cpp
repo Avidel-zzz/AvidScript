@@ -219,17 +219,16 @@ private:
 
 struct FHostImportTrampolineData
 {
+	TArray<EAvidScriptWasmValKind> ParamKinds;
 	TArray<EAvidScriptWasmValKind> ResultKinds;
 	FAvidScriptWasmHostCallback Callback;
 };
 
-wasm_trap_t* HostImportTrampoline(
+wasm_trap_t* HostImportUncheckedTrampoline(
 	void* Env,
 	wasmtime_caller_t* Caller,
-	const wasmtime_val_t* Args,
-	size_t NumArgs,
-	wasmtime_val_t* Results,
-	size_t NumResults)
+	wasmtime_val_raw_t* ArgsAndResults,
+	size_t NumArgsAndResults)
 {
 	FHostImportTrampolineData* Data = static_cast<FHostImportTrampolineData*>(Env);
 	if (Data == nullptr || !Data->Callback)
@@ -237,21 +236,24 @@ wasm_trap_t* HostImportTrampoline(
 		return wasmtime_trap_new("Unbound AvidScript host import", 30);
 	}
 
+	const int32 NumParams = Data->ParamKinds.Num();
+	const int32 NumResults = Data->ResultKinds.Num();
 	TArray<FAvidScriptWasmValue, TInlineAllocator<8>> AvidArgs;
-	AvidArgs.Reserve(static_cast<int32>(NumArgs));
-	for (size_t Index = 0; Index < NumArgs; ++Index)
+	AvidArgs.SetNumUninitialized(NumParams);
+	for (int32 Index = 0; Index < NumParams; ++Index)
 	{
-		FAvidScriptWasmValue Converted;
-		if (!FromWasmtimeVal(Args[Index], Converted))
+		switch (Data->ParamKinds[Index])
 		{
-			return wasmtime_trap_new("Unsupported Wasmtime argument kind in host import", 49);
+		case EAvidScriptWasmValKind::I32: AvidArgs[Index] = FAvidScriptWasmValue::MakeI32(ArgsAndResults[Index].i32); break;
+		case EAvidScriptWasmValKind::I64: AvidArgs[Index] = FAvidScriptWasmValue::MakeI64(ArgsAndResults[Index].i64); break;
+		case EAvidScriptWasmValKind::F32: AvidArgs[Index] = FAvidScriptWasmValue::MakeF32(ArgsAndResults[Index].f32); break;
+		case EAvidScriptWasmValKind::F64: AvidArgs[Index] = FAvidScriptWasmValue::MakeF64(ArgsAndResults[Index].f64); break;
 		}
-		AvidArgs.Add(Converted);
 	}
 
 	TArray<FAvidScriptWasmValue, TInlineAllocator<4>> AvidResults;
-	AvidResults.SetNum(static_cast<int32>(NumResults));
-	for (int32 Index = 0; Index < AvidResults.Num() && Index < Data->ResultKinds.Num(); ++Index)
+	AvidResults.SetNum(NumResults);
+	for (int32 Index = 0; Index < NumResults; ++Index)
 	{
 		AvidResults[Index].Kind = Data->ResultKinds[Index];
 	}
@@ -264,9 +266,15 @@ wasm_trap_t* HostImportTrampoline(
 		return wasmtime_trap_new(Utf8.Get(), static_cast<size_t>(Utf8.Length()));
 	}
 
-	for (size_t Index = 0; Index < NumResults; ++Index)
+	for (int32 Index = 0; Index < NumResults; ++Index)
 	{
-		Results[Index] = ToWasmtimeVal(AvidResults[static_cast<int32>(Index)]);
+		switch (Data->ResultKinds[Index])
+		{
+		case EAvidScriptWasmValKind::I32: ArgsAndResults[Index].i32 = AvidResults[Index].As.I32; break;
+		case EAvidScriptWasmValKind::I64: ArgsAndResults[Index].i64 = AvidResults[Index].As.I64; break;
+		case EAvidScriptWasmValKind::F32: ArgsAndResults[Index].f32 = AvidResults[Index].As.F32; break;
+		case EAvidScriptWasmValKind::F64: ArgsAndResults[Index].f64 = AvidResults[Index].As.F64; break;
+		}
 	}
 	return nullptr;
 }
@@ -317,8 +325,21 @@ struct FAvidScriptWasmInstance::FImpl
 {
 	TSharedPtr<FAvidScriptWasmModule> Module;
 #if AVIDSCRIPT_WITH_WASMTIME
+	struct FCachedExportFunc
+	{
+		wasmtime_func_t Func{};
+		int32 ParamCount = 0;
+		int32 ResultCount = 0;
+		EAvidScriptWasmValKind FirstResultKind = EAvidScriptWasmValKind::I32;
+	};
+
 	wasmtime_store_t* Store = nullptr;
 	wasmtime_instance_t Instance{};
+	TMap<FString, FCachedExportFunc> ExportCache;
+	bool bCheckedMemory = false;
+	bool bHasMemory = false;
+	wasmtime_memory_t CachedMemory{};
+
 	~FImpl()
 	{
 		if (Store != nullptr)
@@ -362,6 +383,10 @@ TSharedPtr<FAvidScriptWasmEngine> FAvidScriptWasmEngine::Create(
 	wasmtime_config_cranelift_opt_level_set(
 		WasmConfig,
 		Config.bOptimizeForSpeed ? WASMTIME_OPT_LEVEL_SPEED : WASMTIME_OPT_LEVEL_NONE);
+	if (Config.bEnableCompilerInlining)
+	{
+		avidscript_wasmtime_config_compiler_inlining_set(WasmConfig, AVIDSCRIPT_WASMTIME_INLINING_ALL);
+	}
 	wasmtime_config_wasm_function_references_set(WasmConfig, Config.bEnableGc);
 	wasmtime_config_wasm_gc_set(WasmConfig, Config.bEnableGc);
 	wasmtime_config_wasm_exceptions_set(WasmConfig, Config.bEnableExceptions);
@@ -611,19 +636,20 @@ TUniquePtr<FAvidScriptWasmInstance> FAvidScriptWasmInstance::Instantiate(
 
 		wasm_functype_t* FuncType = wasm_functype_new(&ParamVec, &ResultVec);
 		auto* TrampolineData = new AvidScriptWasmEnginePrivate::FHostImportTrampolineData();
+		TrampolineData->ParamKinds = Import.Params;
 		TrampolineData->ResultKinds = Import.Results;
 		TrampolineData->Callback = Import.Callback;
 
 		const FTCHARToUTF8 ModUtf8(*Import.ModuleName);
 		const FTCHARToUTF8 FnUtf8(*Import.FunctionName);
-		wasmtime_error_t* DefineErr = wasmtime_linker_define_func(
+		wasmtime_error_t* DefineErr = wasmtime_linker_define_func_unchecked(
 			Linker,
 			ModUtf8.Get(),
 			static_cast<size_t>(ModUtf8.Length()),
 			FnUtf8.Get(),
 			static_cast<size_t>(FnUtf8.Length()),
 			FuncType,
-			&AvidScriptWasmEnginePrivate::HostImportTrampoline,
+			&AvidScriptWasmEnginePrivate::HostImportUncheckedTrampoline,
 			TrampolineData,
 			&AvidScriptWasmEnginePrivate::FinalizeHostImportTrampolineData);
 		wasm_functype_delete(FuncType);
@@ -797,6 +823,121 @@ bool FAvidScriptWasmInstance::CallExportI32(
 	return true;
 }
 
+bool FAvidScriptWasmInstance::CallExportFast(
+	const FString& ExportName,
+	TConstArrayView<FAvidScriptWasmValue> Args,
+	FAvidScriptWasmValue* OptionalOutResult,
+	FString& OutError)
+{
+	OutError.Reset();
+#if !AVIDSCRIPT_WITH_WASMTIME
+	OutError = TEXT("AvidScriptVM was built without Wasmtime support.");
+	return false;
+#else
+	wasmtime_context_t* Context = wasmtime_store_context(Impl->Store);
+	FImpl::FCachedExportFunc* Cached = Impl->ExportCache.Find(ExportName);
+	if (Cached == nullptr)
+	{
+		const FTCHARToUTF8 NameUtf8(*ExportName);
+		wasmtime_extern_t Extern{};
+		if (!wasmtime_instance_export_get(Context, &Impl->Instance, NameUtf8.Get(), static_cast<size_t>(NameUtf8.Length()), &Extern))
+		{
+			OutError = FString::Printf(TEXT("WASM export '%s' not found."), *ExportName);
+			return false;
+		}
+		if (Extern.kind != WASMTIME_EXTERN_FUNC)
+		{
+			wasmtime_extern_delete(&Extern);
+			OutError = FString::Printf(TEXT("WASM export '%s' is not a function."), *ExportName);
+			return false;
+		}
+
+		wasm_functype_t* FuncType = wasmtime_func_type(Context, &Extern.of.func);
+		const wasm_valtype_vec_t* ParamsVec = wasm_functype_params(FuncType);
+		const wasm_valtype_vec_t* ResultsVec = wasm_functype_results(FuncType);
+
+		FImpl::FCachedExportFunc Entry;
+		Entry.Func = Extern.of.func;
+		Entry.ParamCount = ParamsVec ? static_cast<int32>(ParamsVec->size) : 0;
+		Entry.ResultCount = ResultsVec ? static_cast<int32>(ResultsVec->size) : 0;
+		if (Entry.ResultCount > 0 && ResultsVec && ResultsVec->data[0] != nullptr)
+		{
+			switch (wasm_valtype_kind(ResultsVec->data[0]))
+			{
+			case WASM_I32: Entry.FirstResultKind = EAvidScriptWasmValKind::I32; break;
+			case WASM_I64: Entry.FirstResultKind = EAvidScriptWasmValKind::I64; break;
+			case WASM_F32: Entry.FirstResultKind = EAvidScriptWasmValKind::F32; break;
+			case WASM_F64: Entry.FirstResultKind = EAvidScriptWasmValKind::F64; break;
+			default: Entry.FirstResultKind = EAvidScriptWasmValKind::I32; break;
+			}
+		}
+		wasm_functype_delete(FuncType);
+		Cached = &Impl->ExportCache.Add(ExportName, Entry);
+	}
+
+	if (Args.Num() != Cached->ParamCount)
+	{
+		OutError = FString::Printf(TEXT("Export '%s' expected %d args, got %d."), *ExportName, Cached->ParamCount, Args.Num());
+		return false;
+	}
+
+	const int32 SlotCount = FMath::Max(Cached->ParamCount, Cached->ResultCount);
+	wasmtime_val_raw_t StackBuf[16];
+	TArray<wasmtime_val_raw_t> HeapBuf;
+	wasmtime_val_raw_t* RawPtr = StackBuf;
+	if (SlotCount > 16)
+	{
+		HeapBuf.SetNumZeroed(SlotCount);
+		RawPtr = HeapBuf.GetData();
+	}
+	else if (SlotCount > 0)
+	{
+		FMemory::Memzero(StackBuf, static_cast<size_t>(SlotCount) * sizeof(wasmtime_val_raw_t));
+	}
+
+	for (int32 i = 0; i < Args.Num(); ++i)
+	{
+		switch (Args[i].Kind)
+		{
+		case EAvidScriptWasmValKind::I32: RawPtr[i].i32 = Args[i].As.I32; break;
+		case EAvidScriptWasmValKind::I64: RawPtr[i].i64 = Args[i].As.I64; break;
+		case EAvidScriptWasmValKind::F32: RawPtr[i].f32 = Args[i].As.F32; break;
+		case EAvidScriptWasmValKind::F64: RawPtr[i].f64 = Args[i].As.F64; break;
+		}
+	}
+
+	wasm_trap_t* Trap = nullptr;
+	wasmtime_error_t* Error = wasmtime_func_call_unchecked(
+		Context,
+		&Cached->Func,
+		SlotCount > 0 ? RawPtr : nullptr,
+		static_cast<size_t>(SlotCount),
+		&Trap);
+	if (Error != nullptr)
+	{
+		OutError = AvidScriptWasmEnginePrivate::ConsumeWasmtimeError(Error);
+		return false;
+	}
+	if (Trap != nullptr)
+	{
+		OutError = AvidScriptWasmEnginePrivate::ConsumeWasmTrap(Trap);
+		return false;
+	}
+
+	if (OptionalOutResult != nullptr && Cached->ResultCount > 0)
+	{
+		switch (Cached->FirstResultKind)
+		{
+		case EAvidScriptWasmValKind::I32: *OptionalOutResult = FAvidScriptWasmValue::MakeI32(RawPtr[0].i32); break;
+		case EAvidScriptWasmValKind::I64: *OptionalOutResult = FAvidScriptWasmValue::MakeI64(RawPtr[0].i64); break;
+		case EAvidScriptWasmValKind::F32: *OptionalOutResult = FAvidScriptWasmValue::MakeF32(RawPtr[0].f32); break;
+		case EAvidScriptWasmValKind::F64: *OptionalOutResult = FAvidScriptWasmValue::MakeF64(RawPtr[0].f64); break;
+		}
+	}
+	return true;
+#endif
+}
+
 void FAvidScriptWasmInstance::SetEpochDeadline(const uint64 RelativeTicks)
 {
 #if AVIDSCRIPT_WITH_WASMTIME
@@ -834,18 +975,29 @@ bool FAvidScriptWasmInstance::GetLinearMemory(TArrayView<uint8>& OutMemory)
 		return false;
 	}
 	wasmtime_context_t* Context = wasmtime_store_context(Impl->Store);
-	wasmtime_extern_t Extern{};
-	if (!wasmtime_instance_export_get(Context, &Impl->Instance, "memory", 6, &Extern))
+	if (!Impl->bCheckedMemory)
+	{
+		Impl->bCheckedMemory = true;
+		wasmtime_extern_t Extern{};
+		if (wasmtime_instance_export_get(Context, &Impl->Instance, "memory", 6, &Extern))
+		{
+			if (Extern.kind == WASMTIME_EXTERN_MEMORY)
+			{
+				Impl->bHasMemory = true;
+				Impl->CachedMemory = Extern.of.memory;
+			}
+			else
+			{
+				wasmtime_extern_delete(&Extern);
+			}
+		}
+	}
+	if (!Impl->bHasMemory)
 	{
 		return false;
 	}
-	if (Extern.kind != WASMTIME_EXTERN_MEMORY)
-	{
-		wasmtime_extern_delete(&Extern);
-		return false;
-	}
-	uint8* Data = wasmtime_memory_data(Context, &Extern.of.memory);
-	const size_t Size = wasmtime_memory_data_size(Context, &Extern.of.memory);
+	uint8* Data = wasmtime_memory_data(Context, &Impl->CachedMemory);
+	const size_t Size = wasmtime_memory_data_size(Context, &Impl->CachedMemory);
 	OutMemory = TArrayView<uint8>(Data, static_cast<int32>(Size));
 	return true;
 #endif

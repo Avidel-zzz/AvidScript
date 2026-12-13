@@ -64,6 +64,7 @@ struct FAvidScriptWasmEngineConfig
 	bool bEnableEpochInterruption = true;
 	bool bEnableComponentModel = true;
 	bool bOptimizeForSpeed = false;
+	bool bEnableCompilerInlining = false;
 };
 
 class FAvidScriptWasmCallContext
@@ -173,6 +174,13 @@ public:
 		const FString& ExportName,
 		TConstArrayView<FAvidScriptWasmValue> Args,
 		int32& OutResult,
+		FString& OutError);
+
+	/** Zero-allocation fast unchecked call path for cached scalar exports (eliminates boxing and export lookup per call). */
+	bool CallExportFast(
+		const FString& ExportName,
+		TConstArrayView<FAvidScriptWasmValue> Args,
+		FAvidScriptWasmValue* OptionalOutResult,
 		FString& OutError);
 
 	void SetEpochDeadline(uint64 RelativeTicks);

@@ -793,6 +793,45 @@ namespace AvidScript
         }
     }
 
+    /// <summary>
+    /// Data-Oriented Batch Transform Channel: reads/writes up to 4,096 Actors' 64-bit LWC FVectors
+    /// in a single FFI crossing while enforcing {Slot, Generation} safety on every single handle.
+    /// Memory layout in linear scratch: [65536..98303] handles (i64[N]), [98304..196607] vectors (f64[N*3]).
+    /// </summary>
+    public static class UeBatch
+    {
+        public const int HandlesOffset = 65536;
+        public const int VectorsOffset = 98304;
+        public const int MaxBatchCount = 4096;
+
+        public static void SetHandle(int index, long handle)
+        {
+            UeScratch.WriteI64(HandlesOffset + (index << 3), handle);
+        }
+
+        public static int ReadActorLocations(int count)
+        {
+            return UeHost.BatchReadLocations(HandlesOffset, VectorsOffset, count);
+        }
+
+        public static int WriteActorLocations(int count)
+        {
+            return UeHost.BatchWriteLocations(HandlesOffset, VectorsOffset, count);
+        }
+
+        public static double GetX(int index) => UeScratch.ReadF64(VectorsOffset + index * 24);
+        public static double GetY(int index) => UeScratch.ReadF64(VectorsOffset + index * 24 + 8);
+        public static double GetZ(int index) => UeScratch.ReadF64(VectorsOffset + index * 24 + 16);
+
+        public static void SetXYZ(int index, double x, double y, double z)
+        {
+            int off = VectorsOffset + index * 24;
+            UeScratch.WriteF64(off, x);
+            UeScratch.WriteF64(off + 8, y);
+            UeScratch.WriteF64(off + 16, z);
+        }
+    }
+
     public static class UeHost
     {
         [AvidImport("ue", "prop_get_i32")] public static extern int PropGetI32(long handle, int propIndex);
@@ -815,6 +854,8 @@ namespace AvidScript
         [AvidImport("ue", "actor_set_location")] public static extern int ActorSetLocation(long handle, int inOffset);
         [AvidImport("ue", "actor_get_rotation")] public static extern int ActorGetRotation(long handle, int outOffset);
         [AvidImport("ue", "actor_set_rotation")] public static extern int ActorSetRotation(long handle, int inOffset);
+        [AvidImport("ue", "batch_read_locations")] public static extern int BatchReadLocations(int handlesOffset, int outVecsOffset, int count);
+        [AvidImport("ue", "batch_write_locations")] public static extern int BatchWriteLocations(int handlesOffset, int inVecsOffset, int count);
         [AvidImport("ue", "object_get_name")] public static extern int ObjectGetName(long handle, int outOffset, int maxChars);
         [AvidImport("ue", "log_info")] public static extern void LogInfo(int inOffset, int charCount);
         [AvidImport("ue", "reflect_resolve_func")] public static extern int ReflectResolveFunc(int classOff, int classLen, int funcOff, int funcLen);

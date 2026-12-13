@@ -574,6 +574,108 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			return true;
 		});
 
+	// --- Data-Oriented Batch Actor Transform Channel (1 FFI crossing for up to 4,096 Actors, full {Slot,Generation} safety per handle) ---
+	AddImport(TEXT("batch_read_locations"), { K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			if (!IsInGameThread())
+			{
+				Trap = TEXT("UE batch_read_locations rejected off Game Thread.");
+				return false;
+			}
+			const int32 HandlesOff = Args[0].As.I32;
+			const int32 OutVecsOff = Args[1].As.I32;
+			const int32 Count = Args[2].As.I32;
+			if (Count < 0 || Count > 4096)
+			{
+				Trap = FString::Printf(TEXT("batch_read_locations count %d out of range [0..4096]."), Count);
+				return false;
+			}
+			if (Count == 0)
+			{
+				Res[0] = FAvidScriptWasmValue::MakeI32(0);
+				return true;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem)
+				|| !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, HandlesOff, Count * 8, Trap)
+				|| !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, OutVecsOff, Count * 24, Trap))
+			{
+				return false;
+			}
+			const int64* Handles = reinterpret_cast<const int64*>(Mem.GetData() + HandlesOff);
+			double* OutVecs = reinterpret_cast<double*>(Mem.GetData() + OutVecsOff);
+			FAvidScriptObjectHandleResult HandleRes;
+			for (int32 i = 0; i < Count; ++i)
+			{
+				const FAvidScriptObjectHandle H = FAvidScriptObjectHandle::FromUInt64(static_cast<uint64>(Handles[i]));
+				UObject* Obj = ObjectRegistry.ResolveObject(H, HandleRes, false);
+				AActor* Actor = Cast<AActor>(Obj);
+				if (Actor == nullptr)
+				{
+					Trap = HandleRes.ErrorMessage.IsEmpty()
+						? FString::Printf(TEXT("batch_read_locations[%d]: handle does not resolve to a live AActor."), i)
+						: HandleRes.ErrorMessage;
+					return false;
+				}
+				const FVector Loc = Actor->GetActorLocation();
+				OutVecs[i * 3 + 0] = Loc.X;
+				OutVecs[i * 3 + 1] = Loc.Y;
+				OutVecs[i * 3 + 2] = Loc.Z;
+			}
+			Res[0] = FAvidScriptWasmValue::MakeI32(Count);
+			return true;
+		});
+
+	AddImport(TEXT("batch_write_locations"), { K::I32, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			if (!IsInGameThread())
+			{
+				Trap = TEXT("UE batch_write_locations rejected off Game Thread.");
+				return false;
+			}
+			const int32 HandlesOff = Args[0].As.I32;
+			const int32 InVecsOff = Args[1].As.I32;
+			const int32 Count = Args[2].As.I32;
+			if (Count < 0 || Count > 4096)
+			{
+				Trap = FString::Printf(TEXT("batch_write_locations count %d out of range [0..4096]."), Count);
+				return false;
+			}
+			if (Count == 0)
+			{
+				Res[0] = FAvidScriptWasmValue::MakeI32(0);
+				return true;
+			}
+			TArrayView<uint8> Mem;
+			if (!Ctx.GetLinearMemory(Mem)
+				|| !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, HandlesOff, Count * 8, Trap)
+				|| !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, InVecsOff, Count * 24, Trap))
+			{
+				return false;
+			}
+			const int64* Handles = reinterpret_cast<const int64*>(Mem.GetData() + HandlesOff);
+			const double* InVecs = reinterpret_cast<const double*>(Mem.GetData() + InVecsOff);
+			FAvidScriptObjectHandleResult HandleRes;
+			for (int32 i = 0; i < Count; ++i)
+			{
+				const FAvidScriptObjectHandle H = FAvidScriptObjectHandle::FromUInt64(static_cast<uint64>(Handles[i]));
+				UObject* Obj = ObjectRegistry.ResolveObject(H, HandleRes, false);
+				AActor* Actor = Cast<AActor>(Obj);
+				if (Actor == nullptr)
+				{
+					Trap = HandleRes.ErrorMessage.IsEmpty()
+						? FString::Printf(TEXT("batch_write_locations[%d]: handle does not resolve to a live AActor."), i)
+						: HandleRes.ErrorMessage;
+					return false;
+				}
+				Actor->SetActorLocation(FVector(InVecs[i * 3 + 0], InVecs[i * 3 + 1], InVecs[i * 3 + 2]), false, nullptr, ETeleportType::TeleportPhysics);
+			}
+			Res[0] = FAvidScriptWasmValue::MakeI32(Count);
+			return true;
+		});
+
 	AddImport(TEXT("object_get_name"), { K::I64, K::I32, K::I32 }, { K::I32 },
 		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
 		{
@@ -1041,11 +1143,12 @@ void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
 					}
 				}
 
-				// Step 4: Execute inside Wasmtime v45 sandbox (never crashes UE Editor on guest trap!)
+				// Step 4: Execute inside Wasmtime v45 sandbox via fast cached unchecked call path (never crashes UE Editor on guest trap!)
 				Mod->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
-				TArray<FAvidScriptWasmValue> Results;
+				const bool bExpectReturn = (RESULT_PARAM != nullptr && ReturnType != TEXT("void") && !ReturnType.IsEmpty());
+				FAvidScriptWasmValue FastResult;
 				FString CallError;
-				if (!Mod->ActiveInstance->CallExport(ExportName, WasmArgs, Results, CallError))
+				if (!Mod->ActiveInstance->CallExportFast(ExportName, WasmArgs, bExpectReturn ? &FastResult : nullptr, CallError))
 				{
 					const FString StackTrace = DebugController.FormatCallStack();
 					DebugController.ResetCallStack();
@@ -1057,37 +1160,37 @@ void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
 				}
 
 				// Step 5: Write return value back into UE RESULT_PARAM
-				if (RESULT_PARAM == nullptr || ReturnType == TEXT("void") || ReturnType.IsEmpty())
+				if (!bExpectReturn)
 				{
 					return;
 				}
 
-				if (ReturnType == TEXT("int") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::I32)
+				if (ReturnType == TEXT("int") && FastResult.Kind == EAvidScriptWasmValKind::I32)
 				{
-					*static_cast<int32*>(RESULT_PARAM) = Results[0].As.I32;
+					*static_cast<int32*>(RESULT_PARAM) = FastResult.As.I32;
 				}
-				else if (ReturnType == TEXT("long") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::I64)
+				else if (ReturnType == TEXT("long") && FastResult.Kind == EAvidScriptWasmValKind::I64)
 				{
-					*static_cast<int64*>(RESULT_PARAM) = Results[0].As.I64;
+					*static_cast<int64*>(RESULT_PARAM) = FastResult.As.I64;
 				}
-				else if (ReturnType == TEXT("float") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::F32)
+				else if (ReturnType == TEXT("float") && FastResult.Kind == EAvidScriptWasmValKind::F32)
 				{
-					*static_cast<float*>(RESULT_PARAM) = Results[0].As.F32;
+					*static_cast<float*>(RESULT_PARAM) = FastResult.As.F32;
 				}
-				else if (ReturnType == TEXT("double") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::F64)
+				else if (ReturnType == TEXT("double") && FastResult.Kind == EAvidScriptWasmValKind::F64)
 				{
-					*static_cast<double*>(RESULT_PARAM) = Results[0].As.F64;
+					*static_cast<double*>(RESULT_PARAM) = FastResult.As.F64;
 				}
-				else if (ReturnType == TEXT("bool") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::I32)
+				else if (ReturnType == TEXT("bool") && FastResult.Kind == EAvidScriptWasmValKind::I32)
 				{
-					*static_cast<bool*>(RESULT_PARAM) = (Results[0].As.I32 != 0);
+					*static_cast<bool*>(RESULT_PARAM) = (FastResult.As.I32 != 0);
 				}
-				else if (ReturnType == TEXT("string") && Results.Num() == 1 && Results[0].Kind == EAvidScriptWasmValKind::I32)
+				else if (ReturnType == TEXT("string") && FastResult.Kind == EAvidScriptWasmValKind::I32)
 				{
 					TArrayView<uint8> Mem;
 					FString OutStr, ReadErr;
 					if (Mod->ActiveInstance->GetLinearMemory(Mem)
-						&& AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, AvidScript2RuntimeHostInternal::ScratchOutboundReturnOffset, Results[0].As.I32, OutStr, ReadErr))
+						&& AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, AvidScript2RuntimeHostInternal::ScratchOutboundReturnOffset, FastResult.As.I32, OutStr, ReadErr))
 					{
 						*static_cast<FString*>(RESULT_PARAM) = MoveTemp(OutStr);
 					}
@@ -1122,7 +1225,8 @@ bool FAvidScriptRuntimeHost::LoadOrReloadModule(
 	const FString& ModuleId,
 	TConstArrayView<uint8> WasmBytes,
 	FAvidScriptModuleReloadResult& OutResult,
-	FString& OutError)
+	FString& OutError,
+	const bool bUseSpeedTier)
 {
 	OutResult = FAvidScriptModuleReloadResult();
 	OutResult.ModuleId = ModuleId;
@@ -1134,8 +1238,29 @@ bool FAvidScriptRuntimeHost::LoadOrReloadModule(
 		return false;
 	}
 
+	TSharedPtr<FAvidScriptWasmEngine> TargetEngine = WasmEngine;
+	if (bUseSpeedTier)
+	{
+		if (!SpeedWasmEngine.IsValid())
+		{
+			FAvidScriptWasmEngineConfig SpeedCfg;
+			SpeedCfg.bEnableGc = true;
+			SpeedCfg.bEnableExceptions = true;
+			SpeedCfg.bEnableTailCall = true;
+			SpeedCfg.bEnableEpochInterruption = true;
+			SpeedCfg.bOptimizeForSpeed = true;
+			SpeedCfg.bEnableCompilerInlining = true;
+			SpeedWasmEngine = FAvidScriptWasmEngine::Create(SpeedCfg, OutError);
+			if (!SpeedWasmEngine.IsValid())
+			{
+				return false;
+			}
+		}
+		TargetEngine = SpeedWasmEngine;
+	}
+
 	// Phase 1 (Transactional Candidate Preparation — live state untouched on failure!)
-	TSharedPtr<FAvidScriptWasmModule> CandidateModule = WasmEngine->CompileModule(WasmBytes, OutError);
+	TSharedPtr<FAvidScriptWasmModule> CandidateModule = TargetEngine->CompileModule(WasmBytes, OutError);
 	if (!CandidateModule.IsValid())
 	{
 		return false;
@@ -1238,6 +1363,33 @@ bool FAvidScriptRuntimeHost::LoadOrReloadModule(
 	OutResult.WasmSha256 = Slot->WasmSha256;
 	OutResult.LoadAndInstantiateMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
 	return true;
+}
+
+bool FAvidScriptRuntimeHost::CallModuleExportFast(
+	const FString& ModuleId,
+	const FString& ExportName,
+	TConstArrayView<FAvidScriptWasmValue> Args,
+	FAvidScriptWasmValue* OptionalOutResult,
+	FString& OutError)
+{
+	TSharedPtr<FLoadedModule>* Found = LoadedModules.Find(ModuleId);
+	if (Found == nullptr || !Found->IsValid() || !(*Found)->ActiveInstance.IsValid())
+	{
+		OutError = FString::Printf(TEXT("Module '%s' is not loaded."), *ModuleId);
+		return false;
+	}
+	(*Found)->ActiveInstance->SetEpochDeadline(DefaultEpochDeadline);
+	return (*Found)->ActiveInstance->CallExportFast(ExportName, Args, OptionalOutResult, OutError);
+}
+
+bool FAvidScriptRuntimeHost::GetModuleLinearMemory(const FString& ModuleId, TArrayView<uint8>& OutMemory)
+{
+	TSharedPtr<FLoadedModule>* Found = LoadedModules.Find(ModuleId);
+	if (Found == nullptr || !Found->IsValid() || !(*Found)->ActiveInstance.IsValid())
+	{
+		return false;
+	}
+	return (*Found)->ActiveInstance->GetLinearMemory(OutMemory);
 }
 
 bool FAvidScriptRuntimeHost::LoadOrReloadWitComponent(
@@ -1567,5 +1719,6 @@ void FAvidScriptRuntimeHost::Shutdown()
 	DebugController.ResetCallStack();
 	ReflectionBridge.Reset();
 	ObjectRegistry.Reset();
+	SpeedWasmEngine.Reset();
 	WasmEngine.Reset();
 }

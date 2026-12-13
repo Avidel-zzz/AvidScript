@@ -66,7 +66,17 @@ public:
 		const FString& ModuleId,
 		TConstArrayView<uint8> WasmBytes,
 		FAvidScriptModuleReloadResult& OutResult,
+		FString& OutError,
+		bool bUseSpeedTier = false);
+
+	bool CallModuleExportFast(
+		const FString& ModuleId,
+		const FString& ExportName,
+		TConstArrayView<struct FAvidScriptWasmValue> Args,
+		struct FAvidScriptWasmValue* OptionalOutResult,
 		FString& OutError);
+
+	bool GetModuleLinearMemory(const FString& ModuleId, TArrayView<uint8>& OutMemory);
 
 	bool LoadOrReloadWitComponent(
 		const FString& ComponentId,
@@ -112,6 +122,7 @@ private:
 		const TSharedRef<FLoadedModule>& LoadedMod);
 
 	TSharedPtr<FAvidScriptWasmEngine> WasmEngine;
+	TSharedPtr<FAvidScriptWasmEngine> SpeedWasmEngine;
 	FAvidScriptObjectRegistry ObjectRegistry;
 	FAvidScriptReflectionBridge ReflectionBridge;
 	FAvidScriptDebugController DebugController;

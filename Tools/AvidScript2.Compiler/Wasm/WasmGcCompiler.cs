@@ -180,13 +180,13 @@ public sealed class WasmGcCompiler
             wasm.WriteSection(4, sec);
         }
 
-        // Section 5: Memory (1 page = 64 KiB scratch buffer for LWC vectors/strings when UeScratch is used)
+        // Section 5: Memory (4 pages = 256 KiB scratch + data-oriented batch buffer when UeScratch is used)
         if (_plan.UsesLinearMemory)
         {
             var sec = new WasmByteBuffer(8);
             sec.WriteUleb32(1);
             sec.WriteByte(0x00); // min only
-            sec.WriteUleb32(1);  // 1 page (64 KiB)
+            sec.WriteUleb32(4);  // 4 pages (256 KiB: 64 KiB scalar/reflect scratch + 192 KiB batch lane)
             wasm.WriteSection(5, sec);
         }
 
