@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AvidScript2.Compiler.Daemon;
+using AvidScript2.Compiler.Dap;
 using AvidScript2.Compiler.Mcp;
 using AvidScript2.Compiler.MockUe;
 
@@ -58,6 +59,12 @@ public static class Program
             return 0;
         }
 
+        if (args.Length >= 1 && args[0] == "dap")
+        {
+            var dap = new AvidScriptDapServer(service);
+            return dap.RunStdioLoop(Console.OpenStandardInput(), Console.OpenStandardOutput());
+        }
+
         if (args.Length >= 1 && args[0] == "mcp")
         {
             string ueUrl = "http://127.0.0.1:19847";
@@ -99,6 +106,7 @@ public static class Program
                     }
                     if (cmd == "compile_source" || cmd == "compile_sources")
                     {
+                        bool enableDebug = doc.RootElement.TryGetProperty("enable_debug", out var dbgEl) && dbgEl.ValueKind == JsonValueKind.True;
                         AvidScript2CompileResult res;
                         if (doc.RootElement.TryGetProperty("sources", out var sourcesEl) && sourcesEl.ValueKind == JsonValueKind.Object)
                         {
@@ -107,7 +115,7 @@ public static class Program
                             {
                                 map[prop.Name] = prop.Value.GetString() ?? "";
                             }
-                            res = service.Compile(map);
+                            res = service.Compile(map, enableDebug: enableDebug);
                         }
                         else
                         {
@@ -115,7 +123,7 @@ public static class Program
                                 ? (fnEl.GetString() ?? "Script.cs")
                                 : "Script.cs";
                             string source = doc.RootElement.GetProperty("source").GetString() ?? "";
-                            res = service.Compile(source, fileName);
+                            res = service.Compile(source, fileName, enableDebug: enableDebug);
                         }
                         var payload = new
                         {

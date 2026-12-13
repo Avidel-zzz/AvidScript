@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Debugging/AvidScriptDebugController.h"
 #include "DynamicTypes/AvidScriptDynamicClass.h"
 #include "Reflection/AvidScriptReflectionBridge.h"
 #include "Safety/AvidScriptObjectRegistry.h"
@@ -69,6 +70,7 @@ public:
 	FAvidScriptObjectRegistry& GetObjectRegistry() { return ObjectRegistry; }
 	const FAvidScriptObjectRegistry& GetObjectRegistry() const { return ObjectRegistry; }
 	FAvidScriptReflectionBridge& GetReflectionBridge() { return ReflectionBridge; }
+	FAvidScriptDebugController& GetDebugController() { return DebugController; }
 	FString GetLastRuntimeError() const { return LastRuntimeError; }
 	void GetLoadedModuleSummaries(TArray<TPair<FString, TArray<FName>>>& OutModules) const;
 
@@ -84,6 +86,7 @@ private:
 	TSharedPtr<FAvidScriptWasmEngine> WasmEngine;
 	FAvidScriptObjectRegistry ObjectRegistry;
 	FAvidScriptReflectionBridge ReflectionBridge;
+	FAvidScriptDebugController DebugController;
 	TMap<FString, TSharedPtr<FLoadedModule>> LoadedModules;
 	FString LastRuntimeError;
 	uint64 DefaultEpochDeadline = 100000;

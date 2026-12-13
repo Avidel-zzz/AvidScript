@@ -49,12 +49,14 @@ public:
 		const FString& FileName,
 		const FString& CSharpSource,
 		FAvidScriptDaemonCompileResult& OutResult,
-		FString& OutError);
+		FString& OutError,
+		bool bEnableDebug = false);
 
 	bool CompileSources(
 		const TMap<FString, FString>& Sources,
 		FAvidScriptDaemonCompileResult& OutResult,
-		FString& OutError);
+		FString& OutError,
+		bool bEnableDebug = false);
 
 	/** One-shot Editor workflow: compile C# in-memory via warm daemon and transactionally hot-reload into UE RuntimeHost. */
 	bool CompileAndHotReload(
@@ -63,14 +65,16 @@ public:
 		const FString& CSharpSource,
 		FAvidScriptDaemonCompileResult& OutCompile,
 		FAvidScriptModuleReloadResult& OutReload,
-		FString& OutError);
+		FString& OutError,
+		bool bEnableDebug = false);
 
 	bool CompileAndHotReloadSources(
 		const FString& ModuleId,
 		const TMap<FString, FString>& Sources,
 		FAvidScriptDaemonCompileResult& OutCompile,
 		FAvidScriptModuleReloadResult& OutReload,
-		FString& OutError);
+		FString& OutError,
+		bool bEnableDebug = false);
 
 private:
 	bool SendLineAndReadReply(const FString& RequestLine, FString& OutReplyLine, double TimeoutSeconds, FString& OutError);

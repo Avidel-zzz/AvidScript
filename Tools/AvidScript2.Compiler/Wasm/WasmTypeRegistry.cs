@@ -125,6 +125,9 @@ public sealed class WasmModulePlan
     public int StringEqualsFuncIdx { get; set; } = -1;
     public int ReadStringFromScratchFuncIdx { get; set; } = -1;
     public int DelegateCombineFuncIdx { get; set; } = -1;
+    public int DebugEnterFuncIdx { get; set; } = -1;
+    public int DebugStepFuncIdx { get; set; } = -1;
+    public int DebugExitFuncIdx { get; set; } = -1;
     public bool UsesLinearMemory { get; set; }
     public int TotalGlobals { get; private set; }
     private int _nextTypeId = 10; // 1=Object, 2=String, 3=Delegate, 4..9=RefCells/Boxes
@@ -441,7 +444,7 @@ public sealed class WasmModulePlan
     /// <summary>
     /// Full reachability & monomorphization discovery from all [AvidExport] roots.
     /// </summary>
-    public void DiscoverFromExports()
+    public void DiscoverFromExports(bool enableDebug = false)
     {
         var queue = new Queue<CilMethodKey>();
 
@@ -523,8 +526,8 @@ public sealed class WasmModulePlan
             var declType = Asm.ResolveTypeDef(tdHandle);
             foreach (var mh in td.GetMethods())
             {
-                var (exportName, _) = Asm.ReadMethodCustomAttributes(mh);
-                if (exportName != null)
+                var (exportName, importInfo) = Asm.ReadMethodCustomAttributes(mh);
+                if (exportName != null || (enableDebug && importInfo.HasValue && importInfo.Value.Module == "debug"))
                 {
                     string mName = Asm.Md.GetString(Asm.Md.GetMethodDefinition(mh).Name);
                     EnqueueMethod(new CilMethodKey(declType, mh, mName, Array.Empty<CilType>()));
@@ -717,6 +720,12 @@ public sealed class WasmModulePlan
             var sig = BuildWasmMethodSig(imp.Signature, imp.IsStatic);
             imp.FuncTypeIdx = InternFuncType(sig);
             imp.FuncIdx = nextFuncIdx++;
+            if (imp.ImportInfo.HasValue && imp.ImportInfo.Value.Module == "debug")
+            {
+                if (imp.ImportInfo.Value.Name == "enter") DebugEnterFuncIdx = imp.FuncIdx;
+                else if (imp.ImportInfo.Value.Name == "step") DebugStepFuncIdx = imp.FuncIdx;
+                else if (imp.ImportInfo.Value.Name == "exit") DebugExitFuncIdx = imp.FuncIdx;
+            }
         }
 
         // 2. Defined CIL methods

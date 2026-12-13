@@ -568,6 +568,100 @@ public static class Program
         AssertTrue("10. AVID006 rejects non-reflectable [UProperty] type", !r6.Success && r6.Diagnostics.Any(d => d.Id == "AVID006"));
         Console.WriteLine("  [PASS] 10. Built-in Roslyn UE 5.8 Semantic Analyzer (AVID001-AVID006)");
 
+        // ------------------------------------------------------------------
+        // Suite 11: Portable PDB Source Map + Standard DAP Debugger (Breakpoints, 3-Frame Call Stack, StepIn/Out/Over)
+        // ------------------------------------------------------------------
+        const string dapDemoSrc = """
+using AvidScript;
+public static class DapDemo
+{
+    public static int Leaf(int v)
+    {
+        int doubled = v * 2;
+        return doubled + 1;
+    }
+
+    public static int Inner(int x)
+    {
+        int a = Leaf(x);
+        int b = a + 10;
+        return b;
+    }
+
+    [AvidExport("dap_entry")]
+    public static int Entry()
+    {
+        int res = Inner(5);
+        return res;
+    }
+}
+""";
+        var dapEvents = new System.Collections.Concurrent.BlockingCollection<string>();
+        using (var dap = new AvidScript2.Compiler.Dap.AvidScriptDapServer(compiler, ev => dapEvents.Add(ev)))
+        {
+            string WaitEvent(string evtName)
+            {
+                var swEv = Stopwatch.StartNew();
+                while (swEv.ElapsedMilliseconds < 5000)
+                {
+                    if (dapEvents.TryTake(out string? ev, 200))
+                    {
+                        if (ev.Contains($"\"event\":\"{evtName}\"")) return ev;
+                    }
+                }
+                throw new TimeoutException($"Timed out waiting for DAP event '{evtName}'");
+            }
+
+            string initR = dap.HandleRequestJson("""{"seq":1,"type":"request","command":"initialize","arguments":{}}""", out _);
+            AssertTrue("11. DAP initialize ok", initR.Contains("\"success\":true"));
+            WaitEvent("initialized");
+
+            string launchReq = System.Text.Json.JsonSerializer.Serialize(new
+            {
+                seq = 2, type = "request", command = "launch",
+                arguments = new { file = "DapDemo.cs", export = "dap_entry", source = dapDemoSrc }
+            });
+            string launchR = dap.HandleRequestJson(launchReq, out _);
+            AssertTrue("11. DAP launch compiles Portable PDB debug WASM", launchR.Contains("\"success\":true"), launchR);
+
+            // Set breakpoint on line 12: `int a = Leaf(x);` inside DapDemo.Inner
+            string bpR = dap.HandleRequestJson("""{"seq":3,"type":"request","command":"setBreakpoints","arguments":{"source":{"path":"DapDemo.cs"},"breakpoints":[{"line":12}]}}""", out _);
+            AssertTrue("11. DAP breakpoint verified on line 12", bpR.Contains("\"verified\":true"), bpR);
+
+            dap.HandleRequestJson("""{"seq":4,"type":"request","command":"configurationDone","arguments":{}}""", out _);
+
+            string stoppedBp = WaitEvent("stopped");
+            AssertTrue("11. DAP hit breakpoint at line 12", stoppedBp.Contains("\"reason\":\"breakpoint\""), stoppedBp);
+
+            // Inspect multi-frame call stack: [DapDemo.Inner (line 12), DapDemo.Entry (line 20)]
+            string stack1 = dap.HandleRequestJson("""{"seq":5,"type":"request","command":"stackTrace","arguments":{"threadId":1}}""", out _);
+            AssertTrue("11. DAP stackTrace shows DapDemo.Inner + DapDemo.Entry",
+                stack1.Contains("DapDemo.Inner") && stack1.Contains("DapDemo.Entry") && stack1.Contains("\"line\":12"), stack1);
+
+            string vars1 = dap.HandleRequestJson("""{"seq":6,"type":"request","command":"variables","arguments":{"variablesReference":1}}""", out _);
+            AssertTrue("11. DAP variables reports callDepth=2 & method", vars1.Contains("DapDemo.Inner") && vars1.Contains("\"value\":\"2\""), vars1);
+
+            // Step Into Leaf (depth 3!)
+            dap.HandleRequestJson("""{"seq":7,"type":"request","command":"stepIn","arguments":{"threadId":1}}""", out _);
+            WaitEvent("stopped");
+            string stack2 = dap.HandleRequestJson("""{"seq":8,"type":"request","command":"stackTrace","arguments":{"threadId":1}}""", out _);
+            AssertTrue("11. DAP stepIn enters DapDemo.Leaf (3-frame call stack!)",
+                stack2.Contains("DapDemo.Leaf") && stack2.Contains("DapDemo.Inner") && stack2.Contains("DapDemo.Entry"), stack2);
+
+            // Step Out back to Inner (depth 2!)
+            dap.HandleRequestJson("""{"seq":9,"type":"request","command":"stepOut","arguments":{"threadId":1}}""", out _);
+            WaitEvent("stopped");
+            string stack3 = dap.HandleRequestJson("""{"seq":10,"type":"request","command":"stackTrace","arguments":{"threadId":1}}""", out _);
+            AssertTrue("11. DAP stepOut returns to DapDemo.Inner (depth 2)",
+                !stack3.Contains("DapDemo.Leaf") && stack3.Contains("DapDemo.Inner"), stack3);
+
+            // Continue to completion: Leaf(5)=11, Inner(5)=21!
+            dap.HandleRequestJson("""{"seq":11,"type":"request","command":"continue","arguments":{"threadId":1}}""", out _);
+            WaitEvent("terminated");
+            AssertEqual("11. DAP target completed with exact return value (21)", 21, dap.LastReturnI32);
+            Console.WriteLine("  [PASS] 11. Portable PDB Source Map + Standard DAP Debugger (Breakpoints, 3-Frame Stack, StepIn/Out)");
+        }
+
         Console.WriteLine($"AvidScript2.Compiler tests: {_passed}/{_total} passed");
         return 0;
     }

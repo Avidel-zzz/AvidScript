@@ -864,6 +864,13 @@ namespace AvidScript
         }
     }
 
+    public static class DebugHost
+    {
+        [AvidImport("debug", "enter")] public static extern void Enter(int methodId);
+        [AvidImport("debug", "step")] public static extern void Step(int methodId, int line, int column);
+        [AvidImport("debug", "exit")] public static extern void Exit(int methodId);
+    }
+
     public class AvidObject
     {
         public long NativeHandle;

@@ -170,15 +170,20 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 {
 	using K = EAvidScriptWasmValKind;
 
-	auto AddImport = [&](const TCHAR* Name, TArray<K> Params, TArray<K> Results, FAvidScriptWasmHostCallback Cb)
+	auto AddModuleImport = [&](const TCHAR* ModName, const TCHAR* Name, TArray<K> Params, TArray<K> Results, FAvidScriptWasmHostCallback Cb)
 	{
 		FAvidScriptWasmHostImport Imp;
-		Imp.ModuleName = TEXT("ue");
+		Imp.ModuleName = ModName;
 		Imp.FunctionName = Name;
 		Imp.Params = MoveTemp(Params);
 		Imp.Results = MoveTemp(Results);
 		Imp.Callback = MoveTemp(Cb);
 		OutImports.Add(MoveTemp(Imp));
+	};
+
+	auto AddImport = [&](const TCHAR* Name, TArray<K> Params, TArray<K> Results, FAvidScriptWasmHostCallback Cb)
+	{
+		AddModuleImport(TEXT("ue"), Name, MoveTemp(Params), MoveTemp(Results), MoveTemp(Cb));
 	};
 
 	// --- O(1) Typed UPROPERTY Accessors ---
@@ -735,6 +740,28 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			Res[0] = FAvidScriptWasmValue::MakeI32(1);
 			return true;
 		});
+
+	// --- Portable PDB Debug Probes (imported ONLY by enable_debug=true WASM builds; zero overhead in Release) ---
+	AddModuleImport(TEXT("debug"), TEXT("enter"), { K::I32 }, {},
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString&) -> bool
+		{
+			DebugController.OnEnter(Args[0].As.I32);
+			return true;
+		});
+
+	AddModuleImport(TEXT("debug"), TEXT("step"), { K::I32, K::I32, K::I32 }, {},
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString&) -> bool
+		{
+			DebugController.OnStep(Args[0].As.I32, Args[1].As.I32, Args[2].As.I32);
+			return true;
+		});
+
+	AddModuleImport(TEXT("debug"), TEXT("exit"), { K::I32 }, {},
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString&) -> bool
+		{
+			DebugController.OnExit(Args[0].As.I32);
+			return true;
+		});
 }
 
 void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
@@ -917,7 +944,11 @@ void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
 				FString CallError;
 				if (!Mod->ActiveInstance->CallExport(ExportName, WasmArgs, Results, CallError))
 				{
-					LastRuntimeError = FString::Printf(TEXT("Guest trap in '%s': %s"), *ExportName, *CallError);
+					const FString StackTrace = DebugController.FormatCallStack();
+					DebugController.ResetCallStack();
+					LastRuntimeError = StackTrace.IsEmpty()
+						? FString::Printf(TEXT("Guest trap in '%s': %s"), *ExportName, *CallError)
+						: FString::Printf(TEXT("Guest trap in '%s': %s\nC# CallStack:\n%s"), *ExportName, *CallError, *StackTrace);
 					UE_LOG(LogAvidScript2Runtime, Error, TEXT("%s"), *LastRuntimeError);
 					return;
 				}
@@ -1017,6 +1048,9 @@ bool FAvidScriptRuntimeHost::LoadOrReloadModule(
 		}
 	}
 
+	FString DebugMapJson;
+	const bool bHasDebugMap = FAvidScriptWasmEngine::ExtractCustomSectionUtf8(WasmBytes, TEXT("avidscript2.debug_map"), DebugMapJson);
+
 	TArray<FAvidScriptWasmHostImport> HostImports;
 	BuildHostImports(HostImports);
 	TUniquePtr<FAvidScriptWasmInstance> CandidateInstance = FAvidScriptWasmInstance::Instantiate(
@@ -1062,6 +1096,20 @@ bool FAvidScriptRuntimeHost::LoadOrReloadModule(
 	Slot->CompiledModule = CandidateModule;
 	Slot->ActiveInstance = MoveTemp(CandidateInstance);
 	Slot->RegisteredClassNames.Reset();
+
+	DebugController.ResetCallStack();
+	if (bHasDebugMap)
+	{
+		FString DebugMapErr;
+		if (!DebugController.LoadDebugMapJson(DebugMapJson, DebugMapErr))
+		{
+			UE_LOG(LogAvidScript2Runtime, Warning, TEXT("Failed to parse avidscript2.debug_map: %s"), *DebugMapErr);
+		}
+	}
+	else
+	{
+		DebugController.ClearDebugMap();
+	}
 
 	FAvidScriptDynamicTypeRegistry& TypeRegistry = FAvidScriptDynamicTypeRegistry::Get();
 	for (const FAvidScriptDynamicClassSpec& Spec : ClassSpecs)
@@ -1346,6 +1394,9 @@ void FAvidScriptRuntimeHost::Shutdown()
 	{
 		UnloadModule(Id);
 	}
+	DebugController.ClearDebugMap();
+	DebugController.ClearBreakpoints();
+	DebugController.ResetCallStack();
 	ReflectionBridge.Reset();
 	ObjectRegistry.Reset();
 	WasmEngine.Reset();

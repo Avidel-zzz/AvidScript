@@ -238,17 +238,19 @@ bool FAvidScriptCompilerDaemonClient::CompileSource(
 	const FString& FileName,
 	const FString& CSharpSource,
 	FAvidScriptDaemonCompileResult& OutResult,
-	FString& OutError)
+	FString& OutError,
+	const bool bEnableDebug)
 {
 	TMap<FString, FString> Single;
 	Single.Add(FileName, CSharpSource);
-	return CompileSources(Single, OutResult, OutError);
+	return CompileSources(Single, OutResult, OutError, bEnableDebug);
 }
 
 bool FAvidScriptCompilerDaemonClient::CompileSources(
 	const TMap<FString, FString>& Sources,
 	FAvidScriptDaemonCompileResult& OutResult,
-	FString& OutError)
+	FString& OutError,
+	const bool bEnableDebug)
 {
 	OutResult = FAvidScriptDaemonCompileResult();
 	OutError.Reset();
@@ -265,6 +267,10 @@ bool FAvidScriptCompilerDaemonClient::CompileSources(
 		TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&RequestJson);
 	Writer->WriteObjectStart();
 	Writer->WriteValue(TEXT("cmd"), TEXT("compile_sources"));
+	if (bEnableDebug)
+	{
+		Writer->WriteValue(TEXT("enable_debug"), true);
+	}
 	Writer->WriteObjectStart(TEXT("sources"));
 	for (const TPair<FString, FString>& Pair : Sources)
 	{
@@ -366,11 +372,12 @@ bool FAvidScriptCompilerDaemonClient::CompileAndHotReload(
 	const FString& CSharpSource,
 	FAvidScriptDaemonCompileResult& OutCompile,
 	FAvidScriptModuleReloadResult& OutReload,
-	FString& OutError)
+	FString& OutError,
+	const bool bEnableDebug)
 {
 	TMap<FString, FString> Single;
 	Single.Add(FileName, CSharpSource);
-	return CompileAndHotReloadSources(ModuleId, Single, OutCompile, OutReload, OutError);
+	return CompileAndHotReloadSources(ModuleId, Single, OutCompile, OutReload, OutError, bEnableDebug);
 }
 
 bool FAvidScriptCompilerDaemonClient::CompileAndHotReloadSources(
@@ -378,10 +385,11 @@ bool FAvidScriptCompilerDaemonClient::CompileAndHotReloadSources(
 	const TMap<FString, FString>& Sources,
 	FAvidScriptDaemonCompileResult& OutCompile,
 	FAvidScriptModuleReloadResult& OutReload,
-	FString& OutError)
+	FString& OutError,
+	const bool bEnableDebug)
 {
 	OutReload = FAvidScriptModuleReloadResult();
-	if (!CompileSources(Sources, OutCompile, OutError))
+	if (!CompileSources(Sources, OutCompile, OutError, bEnableDebug))
 	{
 		return false;
 	}

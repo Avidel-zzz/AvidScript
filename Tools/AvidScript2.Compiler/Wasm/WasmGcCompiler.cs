@@ -11,11 +11,13 @@ public sealed class WasmGcCompiler
 {
     private readonly WasmModulePlan _plan;
     private readonly IReadOnlyList<DynamicUeClassMetadata> _ueClasses;
+    private readonly PortablePdbDebugMap? _debugMap;
 
-    public WasmGcCompiler(WasmModulePlan plan, IReadOnlyList<DynamicUeClassMetadata> ueClasses)
+    public WasmGcCompiler(WasmModulePlan plan, IReadOnlyList<DynamicUeClassMetadata> ueClasses, PortablePdbDebugMap? debugMap = null)
     {
         _plan = plan;
         _ueClasses = ueClasses;
+        _debugMap = debugMap;
     }
 
     public byte[] CompileModule()
@@ -295,6 +297,12 @@ public sealed class WasmGcCompiler
                 classes = _ueClasses
             });
             wasm.WriteCustomSection("avidscript2.dynamic_types", metaJson);
+        }
+
+        // Section 0: Custom Portable PDB debug source map when compiled with enableDebug
+        if (_debugMap != null && _debugMap.Methods.Count > 0)
+        {
+            wasm.WriteCustomSection("avidscript2.debug_map", _debugMap.ToCustomSectionUtf8Json());
         }
 
         return wasm.ToArray();
@@ -905,10 +913,18 @@ public sealed class WasmGcCompiler
         code.EmitI32Const(0);
         code.EmitLocalSet(pcLocal);
 
+        DebugMethodInfo? dbgMethod = null;
+        if (_debugMap != null && _plan.DebugEnterFuncIdx >= 0 && _debugMap.TryGetMethod(method.Key.MethodHandle, out var foundDbg))
+        {
+            dbgMethod = foundDbg;
+            code.EmitI32Const(dbgMethod.Id);
+            code.EmitCall(_plan.DebugEnterFuncIdx);
+        }
+
         var emitCtx = new MethodEmitState(
             method, ctx, argTypes, cilLocals, argCellLocals, addrTakenLocals, cilLocalIdx,
             pcLocal, blocks, offsetToBlock, GetSpillLocal, GetTmpLocal,
-            tmpI32A, tmpI32B, tmpObjA, tmpObjB);
+            tmpI32A, tmpI32B, tmpObjA, tmpObjB, dbgMethod);
 
         EmitRegion(code, rootRegion, emitCtx, enclosingCatchExnLocal: -1);
 
@@ -916,6 +932,11 @@ public sealed class WasmGcCompiler
         if (method.Signature.ReturnType.Kind != CilTypeKind.Void)
         {
             code.EmitUnreachable();
+        }
+        else if (dbgMethod != null && _plan.DebugExitFuncIdx >= 0)
+        {
+            code.EmitI32Const(dbgMethod.Id);
+            code.EmitCall(_plan.DebugExitFuncIdx);
         }
         code.EmitEnd();
 
@@ -947,7 +968,8 @@ public sealed class WasmGcCompiler
         int TmpI32A,
         int TmpI32B,
         int TmpObjA,
-        int TmpObjB);
+        int TmpObjB,
+        DebugMethodInfo? DebugMethod);
 
     private List<BasicBlock> BuildBasicBlocks(DecodedCilBody body, out Dictionary<int, int> offsetToBlock)
     {
@@ -1569,6 +1591,13 @@ public sealed class WasmGcCompiler
 
         foreach (var ins in blk.Instructions)
         {
+            if (s.DebugMethod != null && _plan.DebugStepFuncIdx >= 0 && s.DebugMethod.OffsetToPoint.TryGetValue(ins.Offset, out var dbgSp))
+            {
+                b.EmitI32Const(s.DebugMethod.Id);
+                b.EmitI32Const(dbgSp.Line);
+                b.EmitI32Const(dbgSp.Column);
+                b.EmitCall(_plan.DebugStepFuncIdx);
+            }
             switch (ins.OpCode)
             {
                 case ILOpCode.Nop: case ILOpCode.Break: case ILOpCode.Volatile: case ILOpCode.Tail: case ILOpCode.Readonly:
@@ -2436,6 +2465,11 @@ public sealed class WasmGcCompiler
                 if (s.Method.Signature.ReturnType.Kind == CilTypeKind.Struct)
                 {
                     b.EmitCall(_plan.Structs[s.Method.Signature.ReturnType.Key].CloneFuncIdx);
+                }
+                if (s.DebugMethod != null && _plan.DebugExitFuncIdx >= 0)
+                {
+                    b.EmitI32Const(s.DebugMethod.Id);
+                    b.EmitCall(_plan.DebugExitFuncIdx);
                 }
                 b.EmitReturn();
                 stack.Clear();

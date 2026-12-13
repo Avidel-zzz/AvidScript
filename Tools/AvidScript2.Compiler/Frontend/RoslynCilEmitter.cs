@@ -60,6 +60,7 @@ public sealed class CilEmitResult
 {
     public bool Success { get; init; }
     public byte[]? PeBytes { get; init; }
+    public byte[]? PdbBytes { get; init; }
     public IReadOnlyList<CompilerDiagnostic> Diagnostics { get; init; } = Array.Empty<CompilerDiagnostic>();
     public IReadOnlyList<DynamicUeClassMetadata> DynamicUeClasses { get; init; } = Array.Empty<DynamicUeClassMetadata>();
     public double RoslynMs { get; init; }
@@ -76,7 +77,7 @@ public sealed class RoslynCilEmitter
         CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.CSharp12);
 
     private static readonly SyntaxTree CachedCoreLibTree =
-        CSharpSyntaxTree.ParseText(AvidCoreLibSource.Source, ParseOptions, path: "AvidCoreLib.cs");
+        CSharpSyntaxTree.ParseText(AvidCoreLibSource.Source, ParseOptions, path: "AvidCoreLib.cs", encoding: Encoding.UTF8);
 
     private static readonly CSharpCompilation BaseCoreCompilation = CSharpCompilation.Create(
         assemblyName: "AvidScript2.Module",
@@ -96,19 +97,23 @@ public sealed class RoslynCilEmitter
         List<(int Index, IPropertySymbol Symbol, string NormType)> SyncedProps,
         List<(IMethodSymbol Symbol, DynamicUeFunctionMetadata Meta)> InstanceFuncs);
 
-    public CilEmitResult Emit(IReadOnlyDictionary<string, string> userSources, string moduleName = "AvidScript2.Module")
+    public CilEmitResult Emit(IReadOnlyDictionary<string, string> userSources, string moduleName = "AvidScript2.Module", bool enableDebug = false)
     {
         var sw = Stopwatch.StartNew();
         var userTrees = new List<SyntaxTree>(userSources.Count);
         foreach (var kv in userSources.OrderBy(k => k.Key, StringComparer.Ordinal))
         {
-            userTrees.Add(CSharpSyntaxTree.ParseText(kv.Value, ParseOptions, path: kv.Key));
+            userTrees.Add(CSharpSyntaxTree.ParseText(kv.Value, ParseOptions, path: kv.Key, encoding: Encoding.UTF8));
         }
 
         // Incremental clone from BaseCoreCompilation reuses CoreLib binding!
         var compilation = BaseCoreCompilation
             .WithAssemblyName(moduleName)
             .AddSyntaxTrees(userTrees);
+        if (enableDebug)
+        {
+            compilation = compilation.WithOptions(compilation.Options.WithOptimizationLevel(OptimizationLevel.Debug));
+        }
 
         // Run built-in Roslyn UE 5.8 semantic analyzer (AVID001-AVID006)
         var ueDiagnostics = UeSemanticAnalyzer.Analyze(compilation);
@@ -130,11 +135,14 @@ public sealed class RoslynCilEmitter
         if (glueSource != null)
         {
             compilation = compilation.AddSyntaxTrees(
-                CSharpSyntaxTree.ParseText(glueSource, ParseOptions, path: "AvidScript2.DynamicGlue.g.cs"));
+                CSharpSyntaxTree.ParseText(glueSource, ParseOptions, path: "AvidScript2.DynamicGlue.g.cs", encoding: Encoding.UTF8));
         }
 
         using var peStream = new MemoryStream(capacity: 32 * 1024);
-        EmitResult emitResult = compilation.Emit(peStream);
+        using var pdbStream = enableDebug ? new MemoryStream(capacity: 16 * 1024) : null;
+        EmitResult emitResult = enableDebug
+            ? compilation.Emit(peStream, pdbStream, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.PortablePdb, runtimeMetadataVersion: "v4.0.30319"))
+            : compilation.Emit(peStream, options: new EmitOptions(runtimeMetadataVersion: "v4.0.30319"));
 
         var diagnostics = emitResult.Diagnostics
             .Where(d => d.Severity >= DiagnosticSeverity.Warning && d.Id is not ("CS0626" or "CS0649" or "CS0169" or "CS0414" or "CS0660" or "CS0661" or "CS8618" or "CS8600" or "CS8601" or "CS8602" or "CS8603" or "CS8604" or "CS8625"))
@@ -156,6 +164,7 @@ public sealed class RoslynCilEmitter
         {
             Success = emitResult.Success,
             PeBytes = emitResult.Success ? peStream.ToArray() : null,
+            PdbBytes = emitResult.Success && pdbStream != null ? pdbStream.ToArray() : null,
             Diagnostics = diagnostics,
             DynamicUeClasses = emitResult.Success ? ueClasses : Array.Empty<DynamicUeClassMetadata>(),
             RoslynMs = sw.Elapsed.TotalMilliseconds
