@@ -409,6 +409,21 @@ TSharedPtr<FAvidScriptWasmEngine> FAvidScriptWasmEngine::Create(
 #endif
 }
 
+TSharedPtr<FAvidScriptWasmEngine> FAvidScriptWasmEngine::CreateFromRawEngine(void* RawEnginePtr)
+{
+#if !AVIDSCRIPT_WITH_WASMTIME
+	return nullptr;
+#else
+	if (RawEnginePtr == nullptr)
+	{
+		return nullptr;
+	}
+	TUniquePtr<FImpl> EngineImpl = MakeUnique<FImpl>();
+	EngineImpl->Engine = static_cast<wasm_engine_t*>(RawEnginePtr);
+	return TSharedPtr<FAvidScriptWasmEngine>(new FAvidScriptWasmEngine(MoveTemp(EngineImpl)));
+#endif
+}
+
 bool FAvidScriptWasmEngine::ExtractCustomSection(
 	TConstArrayView<uint8> WasmBytes,
 	const FString& SectionName,

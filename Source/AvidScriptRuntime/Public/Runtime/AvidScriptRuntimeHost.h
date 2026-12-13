@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AvidScriptAotPrecompiler.h"
 #include "AvidScriptWasmComponent.h"
 #include "Debugging/AvidScriptDebugController.h"
 #include "DynamicTypes/AvidScriptDynamicClass.h"
@@ -69,6 +70,15 @@ public:
 		FString& OutError,
 		bool bUseSpeedTier = false);
 
+	/** Zero-JIT Shipping loader: deserializes a precompiled `.cwasm` AOT artifact directly into UE 5.8 (<2ms). */
+	bool LoadPrecompiledModule(
+		const FString& ModuleId,
+		TConstArrayView<uint8> PrecompiledCwasmBytes,
+		const FString& DynamicTypesMetadataJson,
+		EAvidScriptAotTarget HostTarget,
+		FAvidScriptModuleReloadResult& OutResult,
+		FString& OutError);
+
 	bool CallModuleExportFast(
 		const FString& ModuleId,
 		const FString& ExportName,
@@ -123,6 +133,7 @@ private:
 
 	TSharedPtr<FAvidScriptWasmEngine> WasmEngine;
 	TSharedPtr<FAvidScriptWasmEngine> SpeedWasmEngine;
+	TMap<EAvidScriptAotTarget, TSharedPtr<FAvidScriptWasmEngine>> AotDeserializeEngines;
 	FAvidScriptObjectRegistry ObjectRegistry;
 	FAvidScriptReflectionBridge ReflectionBridge;
 	FAvidScriptDebugController DebugController;

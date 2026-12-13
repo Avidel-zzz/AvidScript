@@ -126,6 +126,8 @@ public:
 	FImpl* GetImpl() const { return Impl.Get(); }
 
 private:
+	friend class FAvidScriptAotPrecompiler;
+	static TSharedPtr<FAvidScriptWasmEngine> CreateFromRawEngine(void* RawEnginePtr);
 	explicit FAvidScriptWasmEngine(TUniquePtr<FImpl> InImpl);
 	TUniquePtr<FImpl> Impl;
 };

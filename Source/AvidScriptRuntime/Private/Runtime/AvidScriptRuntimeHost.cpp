@@ -1365,6 +1365,101 @@ bool FAvidScriptRuntimeHost::LoadOrReloadModule(
 	return true;
 }
 
+bool FAvidScriptRuntimeHost::LoadPrecompiledModule(
+	const FString& ModuleId,
+	TConstArrayView<uint8> PrecompiledCwasmBytes,
+	const FString& DynamicTypesMetadataJson,
+	const EAvidScriptAotTarget HostTarget,
+	FAvidScriptModuleReloadResult& OutResult,
+	FString& OutError)
+{
+	OutResult = FAvidScriptModuleReloadResult();
+	OutResult.ModuleId = ModuleId;
+	OutError.Reset();
+
+	const double StartTime = FPlatformTime::Seconds();
+
+	TSharedPtr<FAvidScriptWasmEngine> AotEngine = AotDeserializeEngines.FindRef(HostTarget);
+	if (!AotEngine.IsValid())
+	{
+		AotEngine = FAvidScriptAotPrecompiler::CreateDeserializeEngine(HostTarget, OutError);
+		if (!AotEngine.IsValid())
+		{
+			return false;
+		}
+		AotDeserializeEngines.Add(HostTarget, AotEngine);
+	}
+
+	TSharedPtr<FAvidScriptWasmModule> CandidateModule = AotEngine->DeserializeModule(PrecompiledCwasmBytes, OutError);
+	if (!CandidateModule.IsValid())
+	{
+		return false;
+	}
+
+	TArray<FAvidScriptDynamicClassSpec> ClassSpecs;
+	if (!DynamicTypesMetadataJson.IsEmpty())
+	{
+		if (!FAvidScriptDynamicTypeRegistry::ParseMetadataJson(DynamicTypesMetadataJson, ClassSpecs, OutError))
+		{
+			return false;
+		}
+	}
+
+	TArray<FAvidScriptWasmHostImport> HostImports;
+	BuildHostImports(HostImports);
+	TUniquePtr<FAvidScriptWasmInstance> CandidateInstance = FAvidScriptWasmInstance::Instantiate(
+		CandidateModule.ToSharedRef(),
+		HostImports,
+		DefaultEpochDeadline,
+		OutError);
+	if (!CandidateInstance.IsValid())
+	{
+		return false;
+	}
+
+	TSharedPtr<FLoadedModule> Slot;
+	if (TSharedPtr<FLoadedModule>* Existing = LoadedModules.Find(ModuleId))
+	{
+		Slot = *Existing;
+	}
+	else
+	{
+		Slot = MakeShared<FLoadedModule>();
+		Slot->ModuleId = ModuleId;
+		LoadedModules.Add(ModuleId, Slot);
+	}
+
+	Slot->WasmSha256 = FAvidScriptHash::Sha256Hex(PrecompiledCwasmBytes);
+	Slot->CompiledModule = CandidateModule;
+	Slot->ActiveInstance = MoveTemp(CandidateInstance);
+	Slot->RegisteredClassNames.Reset();
+
+	FAvidScriptDynamicTypeRegistry& TypeRegistry = FAvidScriptDynamicTypeRegistry::Get();
+	for (const FAvidScriptDynamicClassSpec& Spec : ClassSpecs)
+	{
+		bool bStructuralChange = false;
+		UAvidScriptDynamicClass* DynClass = TypeRegistry.RegisterOrUpdateClass(Spec, bStructuralChange, OutError);
+		if (DynClass == nullptr)
+		{
+			return false;
+		}
+		DynClass->OwningModuleId = ModuleId;
+		BindDynamicClassFunctions(DynClass, Spec, Slot.ToSharedRef());
+		Slot->RegisteredClassNames.Add(Spec.ClassName);
+		OutResult.RegisteredClasses.Add(Spec.ClassName);
+		if (bStructuralChange)
+		{
+			OutResult.bAnyStructuralChange = true;
+			OutResult.StructurallyReloadedClasses.Add(Spec.ClassName);
+		}
+	}
+
+	OutResult.bSucceeded = true;
+	OutResult.WasmSha256 = Slot->WasmSha256;
+	OutResult.LoadAndInstantiateMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
+	return true;
+}
+
 bool FAvidScriptRuntimeHost::CallModuleExportFast(
 	const FString& ModuleId,
 	const FString& ExportName,
@@ -1719,6 +1814,7 @@ void FAvidScriptRuntimeHost::Shutdown()
 	DebugController.ResetCallStack();
 	ReflectionBridge.Reset();
 	ObjectRegistry.Reset();
+	AotDeserializeEngines.Reset();
 	SpeedWasmEngine.Reset();
 	WasmEngine.Reset();
 }

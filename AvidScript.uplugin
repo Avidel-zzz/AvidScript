@@ -1,13 +1,13 @@
 {
   "FileVersion": 3,
   "Version": 2,
-  "VersionName": "2.0.0-dev",
+  "VersionName": "2.0.0",
   "FriendlyName": "AvidScript",
-  "Description": "AvidScript 2.0: pure-plugin WasmGC/Wasmtime C# scripting runtime with dynamic UClass structural hot reload and AI-native tooling.",
+  "Description": "AvidScript 2.0: pure-plugin WasmGC/Wasmtime C# 12 scripting runtime with dynamic UClass structural hot reload, WIT interop, DAP debugging, Cross-Arch AOT, and AI-native MCP tooling.",
   "Category": "Scripting",
   "CreatedBy": "Avid",
   "CanContainContent": false,
-  "IsBetaVersion": true,
+  "IsBetaVersion": false,
   "EnabledByDefault": true,
   "Modules": [
     {
