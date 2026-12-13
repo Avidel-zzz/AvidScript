@@ -23,11 +23,14 @@ public class AvidScriptEditor : ModuleRules
 				"AvidScriptVM",
 				"BlueprintGraph",
 				"DirectoryWatcher",
+				"HTTPServer",
 				"Json",
 				"Kismet",
 				"Projects",
 				"Slate",
 				"SlateCore",
+				"Sockets",
+				"ToolMenus",
 				"UnrealEd"
 			}
 		);

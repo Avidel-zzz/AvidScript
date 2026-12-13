@@ -1106,6 +1106,76 @@ bool FAvidScriptRuntimeHost::PumpAsyncTicks(const FString& ModuleId, int32& OutC
 	return (*Found)->ActiveInstance->CallExportI32(TEXT("__avid_pump_tick"), {}, OutCompletedCount, OutError);
 }
 
+bool FAvidScriptRuntimeHost::ExecuteEphemeralProbe(
+	TConstArrayView<uint8> WasmBytes,
+	const FString& ExportName,
+	UObject* OptionalTargetObject,
+	FString& OutResultText,
+	double& OutRunMs,
+	FString& OutError)
+{
+	OutResultText.Reset();
+	OutRunMs = 0.0;
+	OutError.Reset();
+
+	if (!Initialize(OutError))
+	{
+		return false;
+	}
+
+	const double StartTime = FPlatformTime::Seconds();
+	TSharedPtr<FAvidScriptWasmModule> ProbeModule = WasmEngine->CompileModule(WasmBytes, OutError);
+	if (!ProbeModule.IsValid())
+	{
+		return false;
+	}
+
+	TArray<FAvidScriptWasmHostImport> HostImports;
+	BuildHostImports(HostImports);
+	TUniquePtr<FAvidScriptWasmInstance> ProbeInstance = FAvidScriptWasmInstance::Instantiate(
+		ProbeModule.ToSharedRef(),
+		HostImports,
+		DefaultEpochDeadline,
+		OutError);
+	if (!ProbeInstance.IsValid())
+	{
+		return false;
+	}
+
+	TArray<FAvidScriptWasmValue, TInlineAllocator<1>> Args;
+	if (OptionalTargetObject != nullptr)
+	{
+		FAvidScriptObjectHandleResult HandleRes;
+		const FAvidScriptObjectHandle Handle = ObjectRegistry.RegisterObject(OptionalTargetObject, HandleRes, false);
+		Args.Add(FAvidScriptWasmValue::MakeI64(static_cast<int64>(Handle.ToUInt64())));
+	}
+
+	TArray<FAvidScriptWasmValue> Results;
+	if (!ProbeInstance->CallExport(ExportName, Args, Results, OutError))
+	{
+		OutRunMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
+		return false;
+	}
+
+	if (Results.Num() == 1)
+	{
+		switch (Results[0].Kind)
+		{
+		case EAvidScriptWasmValKind::I32: OutResultText = FString::Printf(TEXT("%d"), Results[0].As.I32); break;
+		case EAvidScriptWasmValKind::I64: OutResultText = FString::Printf(TEXT("%lld"), Results[0].As.I64); break;
+		case EAvidScriptWasmValKind::F32: OutResultText = FString::SanitizeFloat(Results[0].As.F32); break;
+		case EAvidScriptWasmValKind::F64: OutResultText = FString::SanitizeFloat(Results[0].As.F64); break;
+		}
+	}
+	else
+	{
+		OutResultText = TEXT("void");
+	}
+
+	OutRunMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
+	return true;
+}
+
 bool FAvidScriptRuntimeHost::UnloadModule(const FString& ModuleId)
 {
 	TSharedPtr<FLoadedModule> Removed;

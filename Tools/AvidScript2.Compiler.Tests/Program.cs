@@ -487,6 +487,63 @@ public static class Program
         AssertTrue("8b. OOP func marked non-static", !oopCompile.DynamicUeClasses[0].Functions[0].IsStatic);
         Console.WriteLine($"  [PASS] 8b. OOP [UClass] Auto-Glue | {oopCompile.WasmSizeBytes:N0} B | compile {oopCompile.TotalMs:F1}ms");
 
+        // ------------------------------------------------------------------
+        // Suite 9: Offline Mock-UE Sandbox (<100ms) + Standard MCP 2024-11-05 JSON-RPC Server
+        // ------------------------------------------------------------------
+        const string mockActorSrc = """
+            using AvidScript;
+
+            [UClass(Blueprintable = true)]
+            public class AMockSwordActor : AvidActor
+            {
+                [UProperty(EditAnywhere = true, BlueprintReadWrite = true)]
+                public float Damage { get; set; }
+
+                [UFunction(BlueprintCallable = true)]
+                public double StrikeAndMove(int combo)
+                {
+                    FVector loc = GetActorLocation();
+                    SetActorLocation(new FVector(loc.X + 10.5, loc.Y, loc.Z + 25.0));
+                    Log("MockStrike_OK");
+                    return (double)Damage * combo;
+                }
+            }
+            """;
+
+        var mockRes = AvidScript2.Compiler.MockUe.MockUeRunner.CompileAndRun(
+            compiler,
+            mockActorSrc,
+            "AMockSwordActor_StrikeAndMove",
+            returnKind: "f64",
+            actorHandle: 0x0000000100000007L,
+            initialProperties: new Dictionary<int, object> { [0] = 40.5f },
+            extraIntArgs: new[] { 3 },
+            initialLocation: new[] { 100.0, 200.0, 300.0 });
+        AssertTrue("9a. Offline Mock-UE run succeeds", mockRes.Ok, mockRes.Error ?? "");
+        AssertTrue("9a. Mock-UE ReturnF64 (40.5 * 3)", Math.Abs(mockRes.ReturnF64 - 121.5) < 1e-6, $"got {mockRes.ReturnF64}");
+        AssertTrue("9a. Mock-UE LWC LocX updated", Math.Abs(mockRes.ActorLocation[0] - 110.5) < 1e-6, $"got {mockRes.ActorLocation[0]}");
+        AssertTrue("9a. Mock-UE LWC LocZ updated", Math.Abs(mockRes.ActorLocation[2] - 325.0) < 1e-6, $"got {mockRes.ActorLocation[2]}");
+        AssertTrue("9a. Mock-UE captured Guest Log", mockRes.Logs.Count == 1 && mockRes.Logs[0] == "MockStrike_OK");
+        Console.WriteLine($"  [PASS] 9a. Offline Mock-UE Runner | compile {mockRes.CompileMs:F1}ms | run {mockRes.RunMs:F1}ms");
+
+        var mcp = new AvidScript2.Compiler.Mcp.AvidScriptMcpServer(compiler);
+        string initResp = mcp.HandleJsonRpcLine("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""") ?? "";
+        AssertTrue("9b. MCP initialize returns 2024-11-05", initResp.Contains("2024-11-05") && initResp.Contains("avidscript2-mcp"));
+        string listResp = mcp.HandleJsonRpcLine("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""") ?? "";
+        AssertTrue("9b. MCP tools/list exposes all core tools",
+            listResp.Contains("avidscript_check_offline") && listResp.Contains("avidscript_mock_run") &&
+            listResp.Contains("avidscript_ue_reflect_query") && listResp.Contains("avidscript_pie_eval_probe"));
+        string checkReq = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 3,
+            method = "tools/call",
+            @params = new { name = "avidscript_check_offline", arguments = new { file_name = "Test.cs", source = mockActorSrc } }
+        });
+        string checkResp = mcp.HandleJsonRpcLine(checkReq) ?? "";
+        AssertTrue("9b. MCP avidscript_check_offline succeeds", checkResp.Contains("\\u0022success\\u0022:true") || checkResp.Contains("\"success\":true"));
+        Console.WriteLine("  [PASS] 9b. Standard MCP 2024-11-05 JSON-RPC Stdio Server");
+
         Console.WriteLine($"AvidScript2.Compiler tests: {_passed}/{_total} passed");
         return 0;
     }

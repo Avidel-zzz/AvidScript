@@ -50,6 +50,13 @@ public:
 		FString& OutError);
 
 	bool PumpAsyncTicks(const FString& ModuleId, int32& OutCompletedCount, FString& OutError);
+	bool ExecuteEphemeralProbe(
+		TConstArrayView<uint8> WasmBytes,
+		const FString& ExportName,
+		UObject* OptionalTargetObject,
+		FString& OutResultText,
+		double& OutRunMs,
+		FString& OutError);
 	bool UnloadModule(const FString& ModuleId);
 	void Shutdown();
 

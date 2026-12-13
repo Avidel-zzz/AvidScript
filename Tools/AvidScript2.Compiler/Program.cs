@@ -1,5 +1,7 @@
 using System.Text.Json;
 using AvidScript2.Compiler.Daemon;
+using AvidScript2.Compiler.Mcp;
+using AvidScript2.Compiler.MockUe;
 
 namespace AvidScript2.Compiler;
 
@@ -45,6 +47,27 @@ public static class Program
             var res = service.Compile(sources);
             Console.WriteLine(JsonSerializer.Serialize(res, new JsonSerializerOptions { WriteIndented = true }));
             return res.Success ? 0 : 1;
+        }
+
+        if (args.Length >= 1 && args[0] == "mcp")
+        {
+            string ueUrl = "http://127.0.0.1:19847";
+            for (int i = 1; i < args.Length - 1; i++)
+            {
+                if (args[i] == "--ue-url") ueUrl = args[i + 1];
+            }
+            var mcp = new AvidScriptMcpServer(service, ueUrl);
+            return mcp.RunStdioLoop(Console.In, Console.Out);
+        }
+
+        if (args.Length >= 3 && args[0] == "mock-run")
+        {
+            string src = File.ReadAllText(args[1]);
+            string exportName = args[2];
+            string retKind = args.Length >= 4 ? args[3] : "f64";
+            var runRes = MockUeRunner.CompileAndRun(service, src, exportName, retKind);
+            Console.WriteLine(JsonSerializer.Serialize(runRes, new JsonSerializerOptions { WriteIndented = true }));
+            return runRes.Ok ? 0 : 1;
         }
 
         if (args.Length >= 1 && args[0] == "daemon")
