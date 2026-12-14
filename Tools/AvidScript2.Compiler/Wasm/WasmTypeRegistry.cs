@@ -123,12 +123,14 @@ public sealed class WasmModulePlan
     // Intrinsic helper func indices
     public int StringConcatFuncIdx { get; set; } = -1;
     public int StringEqualsFuncIdx { get; set; } = -1;
+    public int StringFromCharsFuncIdx { get; set; } = -1;
     public int ReadStringFromScratchFuncIdx { get; set; } = -1;
     public int DelegateCombineFuncIdx { get; set; } = -1;
     public int DebugEnterFuncIdx { get; set; } = -1;
     public int DebugStepFuncIdx { get; set; } = -1;
     public int DebugExitFuncIdx { get; set; } = -1;
     public bool UsesLinearMemory { get; set; }
+    public bool UsesStringFromChars { get; set; }
     public int TotalGlobals { get; private set; }
     private int _nextTypeId = 10; // 1=Object, 2=String, 3=Delegate, 4..9=RefCells/Boxes
 
@@ -332,9 +334,23 @@ public sealed class WasmModulePlan
         return info;
     }
 
+    public static string CanonicalArrayKey(CilType elemType) => elemType.Kind switch
+    {
+        CilTypeKind.Boolean or CilTypeKind.Byte or CilTypeKind.SByte => "__arr_i8",
+        CilTypeKind.Char or CilTypeKind.Int16 or CilTypeKind.UInt16 => "__arr_i16",
+        CilTypeKind.Int32 or CilTypeKind.UInt32 => "__arr_i32",
+        CilTypeKind.Int64 or CilTypeKind.UInt64 => "__arr_i64",
+        CilTypeKind.Single => "__arr_f32",
+        CilTypeKind.Double => "__arr_f64",
+        _ => elemType.Key
+    };
+
+    public WasmArrayInfo GetArrayInfo(CilType elemType) => Arrays[CanonicalArrayKey(elemType)];
+
     public WasmArrayInfo EnsureArrayType(CilType elemType)
     {
-        if (Arrays.TryGetValue(elemType.Key, out var existing)) return existing;
+        string key = CanonicalArrayKey(elemType);
+        if (Arrays.TryGetValue(key, out var existing)) return existing;
         var storage = ToFieldStorageType(elemType);
         int rawArrIdx = AddRecType(b =>
         {
@@ -357,7 +373,7 @@ public sealed class WasmModulePlan
             TypeId = _nextTypeId++,
             StorageType = storage
         };
-        Arrays[elemType.Key] = info;
+        Arrays[key] = info;
         if (elemType.Kind == CilTypeKind.Struct) EnsureStructType(elemType);
         return info;
     }
@@ -465,8 +481,22 @@ public sealed class WasmModulePlan
                 key.MethodName is "ReadI32" or "WriteI32" or "ReadI64" or "WriteI64" or "ReadF32" or "WriteF32" or "ReadF64" or "WriteF64" or "ReadU16" or "WriteU16" or "ReadStringUtf16";
             if (isScratchIntrinsic) UsesLinearMemory = true;
 
+            bool isStringFromChars =
+                key.DeclaringType.Kind == CilTypeKind.String && mdef.RelativeVirtualAddress == 0 && key.MethodName == "FromChars";
+            if (isStringFromChars)
+            {
+                UsesStringFromChars = true;
+                EnsureArrayType(CilType.Char);
+            }
+
+            bool isMathIntrinsic =
+                (key.DeclaringType.FullName is "System.Math" or "System.MathF") && mdef.RelativeVirtualAddress == 0 &&
+                key.MethodName is "Sqrt" or "Abs" or "Floor" or "Ceiling" or "Round" or "Truncate";
+
             bool isIntrinsic =
                 isScratchIntrinsic ||
+                isStringFromChars ||
+                isMathIntrinsic ||
                 (key.DeclaringType.Kind == CilTypeKind.String && mdef.RelativeVirtualAddress == 0 && key.MethodName is "get_Length" or "get_Chars" or "get_Item" or "Concat" or "Equals") ||
                 (key.DeclaringType.FullName == "System.Array" && mdef.RelativeVirtualAddress == 0 && key.MethodName == "get_Length") ||
                 (key.DeclaringType.Kind == CilTypeKind.Delegate && key.MethodName is ".ctor" or "Invoke");
@@ -788,9 +818,13 @@ public sealed class WasmModulePlan
             DelegateInvokers[sigKey] = (nextFuncIdx++, cur.CallIndirectTypeIdx, cur.DelSig);
         }
 
-        // 8. CoreLib intrinsics: String.Concat, String.Equals, optional UeScratch.ReadStringUtf16
+        // 8. CoreLib intrinsics: String.Concat, String.Equals, optional String.FromChars, optional UeScratch.ReadStringUtf16
         StringConcatFuncIdx = nextFuncIdx++;
         StringEqualsFuncIdx = nextFuncIdx++;
+        if (UsesStringFromChars)
+        {
+            StringFromCharsFuncIdx = nextFuncIdx++;
+        }
         if (UsesLinearMemory)
         {
             ReadStringFromScratchFuncIdx = nextFuncIdx++;

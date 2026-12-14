@@ -55,12 +55,255 @@ namespace System
 
         public static extern string Concat(string a, string b);
         public static string Concat(string a, string b, string c) => Concat(Concat(a, b), c);
+        public static string Concat(string a, string b, string c, string d) => Concat(Concat(a, b), Concat(c, d));
         public static string Concat(object a, object b) => Concat(a == null ? "" : a.ToString(), b == null ? "" : b.ToString());
+        public static string Concat(params string[] values)
+        {
+            if (values == null || values.Length == 0) return "";
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < values.Length; i++) sb.Append(values[i]);
+            return sb.ToString();
+        }
         public static extern bool Equals(string a, string b);
+        public static extern string FromChars(char[] chars, int start, int length);
+        public static bool IsNullOrEmpty(string value) => value == null || value.Length == 0;
         public static bool operator ==(string a, string b) => Equals(a, b);
         public static bool operator !=(string a, string b) => !Equals(a, b);
         public override bool Equals(object obj) => obj is string s && Equals(this, s);
+        public override int GetHashCode()
+        {
+            uint h = 2166136261u;
+            int n = Length;
+            for (int i = 0; i < n; i++)
+            {
+                h ^= (uint)this[i];
+                h *= 16777619u;
+            }
+            return (int)h;
+        }
+        public string Substring(int start, int length)
+        {
+            if (start < 0 || length < 0 || start + length > Length) throw new IndexOutOfRangeException();
+            if (length == 0) return "";
+            char[] buf = new char[length];
+            for (int i = 0; i < length; i++) buf[i] = this[start + i];
+            return FromChars(buf, 0, length);
+        }
+        public string Substring(int start) => Substring(start, Length - start);
+        public int IndexOf(char c)
+        {
+            int n = Length;
+            for (int i = 0; i < n; i++) if (this[i] == c) return i;
+            return -1;
+        }
+        public int IndexOf(string value)
+        {
+            if (value == null) return -1;
+            int vLen = value.Length;
+            if (vLen == 0) return 0;
+            int limit = Length - vLen;
+            for (int i = 0; i <= limit; i++)
+            {
+                bool match = true;
+                for (int j = 0; j < vLen; j++)
+                {
+                    if (this[i + j] != value[j]) { match = false; break; }
+                }
+                if (match) return i;
+            }
+            return -1;
+        }
+        public bool Contains(string value) => IndexOf(value) >= 0;
+        public bool StartsWith(string prefix)
+        {
+            if (prefix == null || prefix.Length > Length) return false;
+            for (int i = 0; i < prefix.Length; i++) if (this[i] != prefix[i]) return false;
+            return true;
+        }
+        public bool EndsWith(string suffix)
+        {
+            if (suffix == null || suffix.Length > Length) return false;
+            int offset = Length - suffix.Length;
+            for (int i = 0; i < suffix.Length; i++) if (this[offset + i] != suffix[i]) return false;
+            return true;
+        }
         public override string ToString() => this;
+    }
+
+    public static class Math
+    {
+        public const double PI = 3.14159265358979323846;
+        public const double Tau = 6.28318530717958647692;
+        public const double E = 2.71828182845904523536;
+
+        public static extern double Abs(double value);
+        public static extern double Sqrt(double value);
+        public static extern double Floor(double value);
+        public static extern double Ceiling(double value);
+        public static extern double Round(double value);
+        public static extern double Truncate(double value);
+
+        public static int Abs(int value) => value < 0 ? -value : value;
+        public static long Abs(long value) => value < 0 ? -value : value;
+        public static float Abs(float value) => MathF.Abs(value);
+        public static int Min(int a, int b) => a < b ? a : b;
+        public static int Max(int a, int b) => a > b ? a : b;
+        public static long Min(long a, long b) => a < b ? a : b;
+        public static long Max(long a, long b) => a > b ? a : b;
+        public static float Min(float a, float b) => a < b ? a : b;
+        public static float Max(float a, float b) => a > b ? a : b;
+        public static double Min(double a, double b) => a < b ? a : b;
+        public static double Max(double a, double b) => a > b ? a : b;
+        public static int Clamp(int v, int min, int max) => v < min ? min : (v > max ? max : v);
+        public static float Clamp(float v, float min, float max) => v < min ? min : (v > max ? max : v);
+        public static double Clamp(double v, double min, double max) => v < min ? min : (v > max ? max : v);
+        public static int Sign(double v) => v < 0.0 ? -1 : (v > 0.0 ? 1 : 0);
+
+        public static double Sin(double x)
+        {
+            double k = Floor((x + PI) / Tau);
+            x -= k * Tau;
+            if (x > PI * 0.5) x = PI - x;
+            else if (x < -PI * 0.5) x = -PI - x;
+            double x2 = x * x;
+            return x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
+        }
+
+        public static double Cos(double x) => Sin(x + PI * 0.5);
+        public static double Tan(double x) => Sin(x) / Cos(x);
+
+        public static double Atan(double x)
+        {
+            bool neg = x < 0.0;
+            if (neg) x = -x;
+            bool inv = x > 1.0;
+            if (inv) x = 1.0 / x;
+            // Range-reduce to |x| <= tan(pi/12) for fast minimax convergence
+            double res;
+            if (x > 0.2679491924311227)
+            {
+                double t = (x * 1.7320508075688772 - 1.0) / (1.7320508075688772 + x);
+                double t2 = t * t;
+                res = (PI / 6.0) + t * (1.0 - t2 * (1.0 / 3.0 - t2 * (1.0 / 5.0 - t2 * (1.0 / 7.0 - t2 / 9.0))));
+            }
+            else
+            {
+                double x2 = x * x;
+                res = x * (1.0 - x2 * (1.0 / 3.0 - x2 * (1.0 / 5.0 - x2 * (1.0 / 7.0 - x2 / 9.0))));
+            }
+            if (inv) res = PI * 0.5 - res;
+            return neg ? -res : res;
+        }
+
+        public static double Atan2(double y, double x)
+        {
+            if (x > 0.0) return Atan(y / x);
+            if (x < 0.0 && y >= 0.0) return Atan(y / x) + PI;
+            if (x < 0.0 && y < 0.0) return Atan(y / x) - PI;
+            if (y > 0.0) return PI * 0.5;
+            if (y < 0.0) return -PI * 0.5;
+            return 0.0;
+        }
+
+        public static double Asin(double x) => Atan2(x, Sqrt(Max(0.0, 1.0 - x * x)));
+        public static double Acos(double x) => PI * 0.5 - Asin(x);
+
+        public static double Exp(double x)
+        {
+            // e^x = 2^k * e^r with |r| <= ln(2)/2
+            const double Ln2 = 0.6931471805599453;
+            int k = (int)Round(x / Ln2);
+            double r = x - k * Ln2;
+            double term = 1.0;
+            double sum = 1.0;
+            for (int i = 1; i <= 12; i++)
+            {
+                term = term * r / i;
+                sum += term;
+            }
+            if (k >= 0) { for (int i = 0; i < k; i++) sum *= 2.0; }
+            else { for (int i = 0; i < -k; i++) sum *= 0.5; }
+            return sum;
+        }
+
+        public static double Log(double x)
+        {
+            if (x <= 0.0) return 0.0;
+            const double Ln2 = 0.6931471805599453;
+            int k = 0;
+            while (x >= 2.0) { x *= 0.5; k++; }
+            while (x < 0.5) { x *= 2.0; k--; }
+            double t = (x - 1.0) / (x + 1.0);
+            double t2 = t * t;
+            double p = t;
+            double sum = 0.0;
+            for (int i = 1; i <= 15; i += 2)
+            {
+                sum += p / i;
+                p *= t2;
+            }
+            return 2.0 * sum + k * Ln2;
+        }
+
+        public static double Pow(double x, double y)
+        {
+            if (y == 0.0) return 1.0;
+            if (x == 0.0) return 0.0;
+            return Exp(y * Log(x));
+        }
+    }
+
+    public static class MathF
+    {
+        public const float PI = 3.14159265f;
+        public const float Tau = 6.28318530f;
+
+        public static extern float Abs(float value);
+        public static extern float Sqrt(float value);
+        public static extern float Floor(float value);
+        public static extern float Ceiling(float value);
+        public static extern float Round(float value);
+        public static extern float Truncate(float value);
+
+        public static float Min(float a, float b) => a < b ? a : b;
+        public static float Max(float a, float b) => a > b ? a : b;
+        public static float Clamp(float v, float min, float max) => v < min ? min : (v > max ? max : v);
+        public static float Lerp(float a, float b, float t) => a + (b - a) * t;
+        public static float Sin(float x) => (float)Math.Sin(x);
+        public static float Cos(float x) => (float)Math.Cos(x);
+        public static float Tan(float x) => (float)Math.Tan(x);
+        public static float Atan(float x) => (float)Math.Atan(x);
+        public static float Atan2(float y, float x) => (float)Math.Atan2(y, x);
+        public static float Asin(float x) => (float)Math.Asin(x);
+        public static float Acos(float x) => (float)Math.Acos(x);
+        public static float Pow(float x, float y) => (float)Math.Pow(x, y);
+        public static float Exp(float x) => (float)Math.Exp(x);
+        public static float Log(float x) => (float)Math.Log(x);
+    }
+
+    public sealed class Random
+    {
+        private uint _state;
+        public Random() { _state = 2463534242u; }
+        public Random(int seed)
+        {
+            _state = (uint)seed;
+            if (_state == 0u) _state = 2463534242u;
+        }
+        private uint NextU32()
+        {
+            uint x = _state;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            _state = x;
+            return x;
+        }
+        public int Next() => (int)(NextU32() & 0x7FFFFFFFu);
+        public int Next(int maxValue) => maxValue <= 0 ? 0 : (int)(NextU32() % (uint)maxValue);
+        public int Next(int minValue, int maxValue) => maxValue <= minValue ? minValue : minValue + Next(maxValue - minValue);
+        public double NextDouble() => (NextU32() & 0x7FFFFFFFu) * (1.0 / 2147483648.0);
+        public float NextSingle() => (float)NextDouble();
     }
 
     public abstract class Array : Object
@@ -226,6 +469,32 @@ namespace System.Collections.Generic
             _count = 0;
         }
 
+        public bool Contains(T item) => IndexOf(item) >= 0;
+
+        public int IndexOf(T item)
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                if (EqualityComparer<T>.DefaultEquals(_items[i], item)) return i;
+            }
+            return -1;
+        }
+
+        public bool Remove(T item)
+        {
+            int idx = IndexOf(item);
+            if (idx < 0) return false;
+            RemoveAt(idx);
+            return true;
+        }
+
+        public void RemoveAt(int index)
+        {
+            if (index < 0 || index >= _count) throw new IndexOutOfRangeException();
+            for (int i = index; i < _count - 1; i++) _items[i] = _items[i + 1];
+            _count = _count - 1;
+        }
+
         public Enumerator GetEnumerator() => new Enumerator(this);
 
         IEnumerator<T> IEnumerable<T>.GetEnumerator() => new Enumerator(this);
@@ -256,6 +525,326 @@ namespace System.Collections.Generic
 
             public void Dispose() { }
         }
+    }
+
+    public struct KeyValuePair<TKey, TValue>
+    {
+        public TKey Key { get; }
+        public TValue Value { get; }
+        public KeyValuePair(TKey key, TValue value) { Key = key; Value = value; }
+    }
+
+    public static class EqualityComparer<T>
+    {
+        public static int DefaultHashCode(T value)
+        {
+            object o = value;
+            if (o == null) return 0;
+            if (o is string s) return s.GetHashCode();
+            if (o is int iv) return iv;
+            if (o is long lv) return (int)(lv ^ (lv >> 32));
+            if (o is uint uv) return (int)uv;
+            if (o is ulong ulv) return (int)(ulv ^ (ulv >> 32));
+            if (o is bool bv) return bv ? 1 : 0;
+            if (o is char cv) return (int)cv;
+            return o.GetHashCode();
+        }
+
+        public static bool DefaultEquals(T a, T b)
+        {
+            object oa = a;
+            object ob = b;
+            if (oa == ob) return true;
+            if (oa == null || ob == null) return false;
+            if (oa is string sa && ob is string sb) return string.Equals(sa, sb);
+            if (oa is int ia && ob is int ib) return ia == ib;
+            if (oa is long la && ob is long lb) return la == lb;
+            if (oa is uint ua && ob is uint ub) return ua == ub;
+            if (oa is ulong ula && ob is ulong ulb) return ula == ulb;
+            if (oa is bool ba && ob is bool bb) return ba == bb;
+            if (oa is char ca && ob is char cb) return ca == cb;
+            return oa.Equals(ob);
+        }
+    }
+
+    public class Dictionary<TKey, TValue>
+    {
+        private TKey[] _keys;
+        private TValue[] _values;
+        private int[] _hashes;
+        private byte[] _states; // 0=empty, 1=occupied, 2=tombstone
+        private int _count;
+        private int _usedSlots;
+
+        public Dictionary() : this(16) { }
+
+        public Dictionary(int capacity)
+        {
+            int cap = 16;
+            while (cap < capacity * 2) cap <<= 1;
+            _keys = new TKey[cap];
+            _values = new TValue[cap];
+            _hashes = new int[cap];
+            _states = new byte[cap];
+            _count = 0;
+            _usedSlots = 0;
+        }
+
+        public int Count => _count;
+
+        public TValue this[TKey key]
+        {
+            get
+            {
+                if (TryGetValue(key, out TValue val)) return val;
+                throw new InvalidOperationException("Key not found in Dictionary.");
+            }
+            set => Insert(key, value, overwrite: true);
+        }
+
+        public void Add(TKey key, TValue value)
+        {
+            if (!Insert(key, value, overwrite: false))
+                throw new ArgumentException("Duplicate key in Dictionary.");
+        }
+
+        public bool ContainsKey(TKey key) => FindSlot(key, EqualityComparer<TKey>.DefaultHashCode(key)) >= 0;
+
+        public bool TryGetValue(TKey key, out TValue value)
+        {
+            int slot = FindSlot(key, EqualityComparer<TKey>.DefaultHashCode(key));
+            if (slot >= 0)
+            {
+                value = _values[slot];
+                return true;
+            }
+            value = default;
+            return false;
+        }
+
+        public bool Remove(TKey key)
+        {
+            int slot = FindSlot(key, EqualityComparer<TKey>.DefaultHashCode(key));
+            if (slot < 0) return false;
+            _states[slot] = 2; // tombstone
+            _count = _count - 1;
+            return true;
+        }
+
+        public void Clear()
+        {
+            for (int i = 0; i < _states.Length; i++) _states[i] = 0;
+            _count = 0;
+            _usedSlots = 0;
+        }
+
+        public List<TKey> GetKeys()
+        {
+            var list = new List<TKey>(_count);
+            for (int i = 0; i < _states.Length; i++)
+            {
+                if (_states[i] == 1) list.Add(_keys[i]);
+            }
+            return list;
+        }
+
+        private int FindSlot(TKey key, int hash)
+        {
+            int mask = _states.Length - 1;
+            int idx = hash & mask;
+            for (int probe = 0; probe < _states.Length; probe++)
+            {
+                byte st = _states[idx];
+                if (st == 0) return -1;
+                if (st == 1 && _hashes[idx] == hash && EqualityComparer<TKey>.DefaultEquals(_keys[idx], key))
+                    return idx;
+                idx = (idx + 1) & mask;
+            }
+            return -1;
+        }
+
+        private bool Insert(TKey key, TValue value, bool overwrite)
+        {
+            if (_usedSlots * 10 >= _states.Length * 7) Resize(_states.Length * 2);
+            int hash = EqualityComparer<TKey>.DefaultHashCode(key);
+            int mask = _states.Length - 1;
+            int idx = hash & mask;
+            int firstTombstone = -1;
+            for (int probe = 0; probe < _states.Length; probe++)
+            {
+                byte st = _states[idx];
+                if (st == 0)
+                {
+                    int target = firstTombstone >= 0 ? firstTombstone : idx;
+                    _keys[target] = key;
+                    _values[target] = value;
+                    _hashes[target] = hash;
+                    if (_states[target] == 0) _usedSlots = _usedSlots + 1;
+                    _states[target] = 1;
+                    _count = _count + 1;
+                    return true;
+                }
+                if (st == 1 && _hashes[idx] == hash && EqualityComparer<TKey>.DefaultEquals(_keys[idx], key))
+                {
+                    if (!overwrite) return false;
+                    _values[idx] = value;
+                    return true;
+                }
+                if (st == 2 && firstTombstone < 0) firstTombstone = idx;
+                idx = (idx + 1) & mask;
+            }
+            return false;
+        }
+
+        private void Resize(int newCap)
+        {
+            var oldKeys = _keys;
+            var oldValues = _values;
+            var oldStates = _states;
+            _keys = new TKey[newCap];
+            _values = new TValue[newCap];
+            _hashes = new int[newCap];
+            _states = new byte[newCap];
+            _count = 0;
+            _usedSlots = 0;
+            for (int i = 0; i < oldStates.Length; i++)
+            {
+                if (oldStates[i] == 1) Insert(oldKeys[i], oldValues[i], overwrite: true);
+            }
+        }
+    }
+
+    public class HashSet<T>
+    {
+        private readonly Dictionary<T, byte> _map = new Dictionary<T, byte>();
+        public int Count => _map.Count;
+        public bool Add(T item)
+        {
+            if (_map.ContainsKey(item)) return false;
+            _map[item] = 1;
+            return true;
+        }
+        public bool Contains(T item) => _map.ContainsKey(item);
+        public bool Remove(T item) => _map.Remove(item);
+        public void Clear() => _map.Clear();
+    }
+}
+
+namespace System.Text
+{
+    public sealed class StringBuilder
+    {
+        private char[] _buf;
+        private int _len;
+
+        public StringBuilder() : this(32) { }
+        public StringBuilder(int capacity)
+        {
+            _buf = new char[capacity > 16 ? capacity : 16];
+            _len = 0;
+        }
+
+        public int Length => _len;
+
+        private void EnsureCapacity(int needed)
+        {
+            if (needed <= _buf.Length) return;
+            int cap = _buf.Length * 2;
+            while (cap < needed) cap *= 2;
+            char[] next = new char[cap];
+            for (int i = 0; i < _len; i++) next[i] = _buf[i];
+            _buf = next;
+        }
+
+        public StringBuilder Append(char c)
+        {
+            EnsureCapacity(_len + 1);
+            _buf[_len] = c;
+            _len = _len + 1;
+            return this;
+        }
+
+        public StringBuilder Append(string s)
+        {
+            if (s == null || s.Length == 0) return this;
+            int n = s.Length;
+            EnsureCapacity(_len + n);
+            for (int i = 0; i < n; i++) _buf[_len + i] = s[i];
+            _len = _len + n;
+            return this;
+        }
+
+        public StringBuilder Append(bool value) => Append(value ? "True" : "False");
+
+        public StringBuilder Append(int value) => Append((long)value);
+
+        public StringBuilder Append(long value)
+        {
+            if (value == 0L) return Append('0');
+            if (value < 0L)
+            {
+                Append('-');
+                if (value == -9223372036854775808L) return Append("9223372036854775808");
+                value = -value;
+            }
+            char[] digits = new char[24];
+            int count = 0;
+            while (value > 0L)
+            {
+                digits[count++] = (char)('0' + (int)(value % 10L));
+                value /= 10L;
+            }
+            EnsureCapacity(_len + count);
+            for (int i = count - 1; i >= 0; i--) _buf[_len++] = digits[i];
+            return this;
+        }
+
+        public StringBuilder Append(double value) => AppendDouble(value, 3);
+        public StringBuilder Append(float value) => AppendDouble((double)value, 2);
+
+        public StringBuilder AppendDouble(double value, int decimals)
+        {
+            if (value < 0.0)
+            {
+                Append('-');
+                value = -value;
+            }
+            double scale = 1.0;
+            for (int i = 0; i < decimals; i++) scale *= 10.0;
+            long scaled = (long)Math.Round(value * scale);
+            long intPart = scaled / (long)scale;
+            long fracPart = scaled % (long)scale;
+            Append(intPart);
+            if (decimals > 0)
+            {
+                Append('.');
+                char[] fbuf = new char[decimals];
+                for (int i = decimals - 1; i >= 0; i--)
+                {
+                    fbuf[i] = (char)('0' + (int)(fracPart % 10L));
+                    fracPart /= 10L;
+                }
+                for (int i = 0; i < decimals; i++) Append(fbuf[i]);
+            }
+            return this;
+        }
+
+        public StringBuilder Append(object value)
+        {
+            if (value == null) return this;
+            if (value is string s) return Append(s);
+            if (value is int iv) return Append(iv);
+            if (value is long lv) return Append(lv);
+            if (value is float fv) return Append(fv);
+            if (value is double dv) return Append(dv);
+            if (value is bool bv) return Append(bv);
+            if (value is char cv) return Append(cv);
+            return Append(value.ToString());
+        }
+
+        public StringBuilder AppendLine(string s) => Append(s).Append('\n');
+        public void Clear() { _len = 0; }
+        public override string ToString() => _len == 0 ? "" : string.FromChars(_buf, 0, _len);
     }
 }
 
@@ -347,6 +936,55 @@ namespace System.Threading
 
 namespace System.Runtime.CompilerServices
 {
+    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct)]
+    public sealed class InterpolatedStringHandlerAttribute : Attribute { }
+
+    [InterpolatedStringHandler]
+    public struct DefaultInterpolatedStringHandler
+    {
+        private System.Text.StringBuilder _sb;
+
+        public DefaultInterpolatedStringHandler(int literalLength, int formattedCount)
+        {
+            _sb = new System.Text.StringBuilder(literalLength + formattedCount * 8);
+        }
+
+        private System.Text.StringBuilder EnsureSb()
+        {
+            if (_sb == null) _sb = new System.Text.StringBuilder(32);
+            return _sb;
+        }
+
+        public void AppendLiteral(string value) => EnsureSb().Append(value);
+        public void AppendFormatted(string value) => EnsureSb().Append(value);
+        public void AppendFormatted(int value) => EnsureSb().Append(value);
+        public void AppendFormatted(long value) => EnsureSb().Append(value);
+        public void AppendFormatted(float value) => EnsureSb().Append(value);
+        public void AppendFormatted(double value) => EnsureSb().Append(value);
+        public void AppendFormatted(bool value) => EnsureSb().Append(value);
+        public void AppendFormatted(char value) => EnsureSb().Append(value);
+        public void AppendFormatted<T>(T value) => EnsureSb().Append((object)value);
+        public void AppendFormatted(float value, string format) => EnsureSb().AppendDouble((double)value, ParseDecimals(format, 2));
+        public void AppendFormatted(double value, string format) => EnsureSb().AppendDouble(value, ParseDecimals(format, 2));
+
+        private static int ParseDecimals(string fmt, int fallback)
+        {
+            if (fmt != null && fmt.Length == 2 && (fmt[0] == 'F' || fmt[0] == 'f'))
+            {
+                int d = fmt[1] - '0';
+                if (d >= 0 && d <= 6) return d;
+            }
+            return fallback;
+        }
+
+        public string ToStringAndClear()
+        {
+            string res = _sb == null ? "" : _sb.ToString();
+            if (_sb != null) _sb.Clear();
+            return res;
+        }
+    }
+
     public static class RuntimeHelpers
     {
         public static void InitializeArray(Array array, RuntimeFieldHandle fldHandle) { }
@@ -714,9 +1352,38 @@ namespace AvidScript
         }
 
         public static FVector Zero => new FVector(0.0, 0.0, 0.0);
+        public static FVector One => new FVector(1.0, 1.0, 1.0);
+        public static FVector ForwardVector => new FVector(1.0, 0.0, 0.0);
+        public static FVector RightVector => new FVector(0.0, 1.0, 0.0);
+        public static FVector UpVector => new FVector(0.0, 0.0, 1.0);
+
+        public double LengthSquared() => X * X + Y * Y + Z * Z;
+        public double Length() => System.Math.Sqrt(X * X + Y * Y + Z * Z);
+        public FVector GetSafeNormal()
+        {
+            double lenSq = LengthSquared();
+            if (lenSq < 1e-12) return Zero;
+            double inv = 1.0 / System.Math.Sqrt(lenSq);
+            return new FVector(X * inv, Y * inv, Z * inv);
+        }
+
+        public static double Dot(FVector a, FVector b) => a.X * b.X + a.Y * b.Y + a.Z * b.Z;
+        public static FVector Cross(FVector a, FVector b) => new FVector(
+            a.Y * b.Z - a.Z * b.Y,
+            a.Z * b.X - a.X * b.Z,
+            a.X * b.Y - a.Y * b.X);
+        public static double Distance(FVector a, FVector b) => (a - b).Length();
+        public static FVector Lerp(FVector a, FVector b, double t) => new FVector(
+            a.X + (b.X - a.X) * t,
+            a.Y + (b.Y - a.Y) * t,
+            a.Z + (b.Z - a.Z) * t);
+
         public static FVector operator +(FVector a, FVector b) => new FVector(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
         public static FVector operator -(FVector a, FVector b) => new FVector(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+        public static FVector operator -(FVector v) => new FVector(-v.X, -v.Y, -v.Z);
         public static FVector operator *(FVector v, double s) => new FVector(v.X * s, v.Y * s, v.Z * s);
+        public static FVector operator *(double s, FVector v) => new FVector(v.X * s, v.Y * s, v.Z * s);
+        public static FVector operator /(FVector v, double s) => new FVector(v.X / s, v.Y / s, v.Z / s);
     }
 
     public struct FRotator
@@ -733,6 +1400,73 @@ namespace AvidScript
         }
 
         public static FRotator Zero => new FRotator(0.0, 0.0, 0.0);
+
+        public FVector ForwardVector()
+        {
+            const double Deg2Rad = System.Math.PI / 180.0;
+            double cp = System.Math.Cos(Pitch * Deg2Rad);
+            double sp = System.Math.Sin(Pitch * Deg2Rad);
+            double cy = System.Math.Cos(Yaw * Deg2Rad);
+            double sy = System.Math.Sin(Yaw * Deg2Rad);
+            return new FVector(cp * cy, cp * sy, sp);
+        }
+    }
+
+    public struct FQuat
+    {
+        public double X;
+        public double Y;
+        public double Z;
+        public double W;
+
+        public FQuat(double x, double y, double z, double w) { X = x; Y = y; Z = z; W = w; }
+        public static FQuat Identity => new FQuat(0.0, 0.0, 0.0, 1.0);
+
+        public FVector RotateVector(FVector v)
+        {
+            FVector qv = new FVector(X, Y, Z);
+            FVector t = 2.0 * FVector.Cross(qv, v);
+            return v + (W * t) + FVector.Cross(qv, t);
+        }
+    }
+
+    public struct FTransform
+    {
+        public FQuat Rotation;
+        public FVector Location;
+        public FVector Scale3D;
+
+        public FTransform(FQuat rotation, FVector location, FVector scale3D)
+        {
+            Rotation = rotation;
+            Location = location;
+            Scale3D = scale3D;
+        }
+
+        public static FTransform Identity => new FTransform(FQuat.Identity, FVector.Zero, FVector.One);
+
+        public FVector TransformPosition(FVector p)
+        {
+            FVector scaled = new FVector(p.X * Scale3D.X, p.Y * Scale3D.Y, p.Z * Scale3D.Z);
+            return Rotation.RotateVector(scaled) + Location;
+        }
+    }
+
+    public struct FLinearColor
+    {
+        public float R;
+        public float G;
+        public float B;
+        public float A;
+
+        public FLinearColor(float r, float g, float b, float a = 1.0f) { R = r; G = g; B = b; A = a; }
+        public static FLinearColor White => new FLinearColor(1f, 1f, 1f, 1f);
+        public static FLinearColor Black => new FLinearColor(0f, 0f, 0f, 1f);
+        public static FLinearColor Red => new FLinearColor(1f, 0f, 0f, 1f);
+        public static FLinearColor Green => new FLinearColor(0f, 1f, 0f, 1f);
+        public static FLinearColor Blue => new FLinearColor(0f, 0f, 1f, 1f);
+        public static FLinearColor Lerp(FLinearColor a, FLinearColor b, float t)
+            => new FLinearColor(a.R + (b.R - a.R) * t, a.G + (b.G - a.G) * t, a.B + (b.B - a.B) * t, a.A + (b.A - a.A) * t);
     }
 
     /// <summary>

@@ -97,6 +97,14 @@ public sealed class WasmGcCompiler
         definedBodies.Add(EmitStringConcat());
         definedFuncTypes.Add(fnObjObjToI32);
         definedBodies.Add(EmitStringEquals());
+        if (_plan.UsesStringFromChars)
+        {
+            int fnObjI32I32ToObj = _plan.InternFuncType(new WasmFuncSig(
+                new[] { WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx), WasmValType.I32, WasmValType.I32 },
+                new[] { WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx) }));
+            definedFuncTypes.Add(fnObjI32I32ToObj);
+            definedBodies.Add(EmitStringFromChars());
+        }
         if (_plan.UsesLinearMemory)
         {
             int fnI32I32ToObj = _plan.InternFuncType(new WasmFuncSig(
@@ -708,6 +716,49 @@ public sealed class WasmGcCompiler
         b.EmitEnd(); b.EmitEnd();
 
         b.EmitI32Const(1);
+        b.EmitEnd();
+        return b;
+    }
+
+    private WasmByteBuffer EmitStringFromChars()
+    {
+        var charArrInfo = _plan.GetArrayInfo(CilType.Char);
+        var b = new WasmByteBuffer(160);
+        // params: 0=charArrObj(ref null 0), 1=start(i32), 2=len(i32)
+        // locals: 3=rawSrc(ref null rawCharArr), 4=dst(ref null CharArrayTypeIdx), 5=i(i32)
+        b.WriteUleb32(3);
+        b.WriteUleb32(1); WasmValType.RefNull(charArrInfo.RawArrayTypeIdx).WriteTo(b);
+        b.WriteUleb32(1); WasmValType.RefNull(WasmModulePlan.CharArrayTypeIdx).WriteTo(b);
+        b.WriteUleb32(1); WasmValType.I32.WriteTo(b);
+
+        // dst = array.new_default(len)
+        b.EmitLocalGet(2);
+        b.EmitArrayNewDefault(WasmModulePlan.CharArrayTypeIdx);
+        b.EmitLocalSet(4);
+
+        // if (charArrObj != null && len > 0)
+        b.EmitLocalGet(0); b.EmitRefIsNull(); b.WriteByte(0x45); // !is_null
+        b.EmitLocalGet(2); b.EmitI32Const(0); b.WriteByte(0x4A); // len > 0 (i32.gt_s)
+        b.WriteByte(0x71); // i32.and
+        b.EmitIfVoid();
+        b.EmitLocalGet(0); b.EmitRefCastNull(charArrInfo.WrapperStructTypeIdx); b.EmitStructGet(charArrInfo.WrapperStructTypeIdx, 1);
+        b.EmitLocalSet(3);
+        b.EmitI32Const(0); b.EmitLocalSet(5);
+        b.EmitBlockVoid(); b.EmitLoopVoid();
+        b.EmitLocalGet(5); b.EmitLocalGet(2); b.WriteByte(0x4E); b.EmitBrIf(1); // i >= len
+        b.EmitLocalGet(4); b.EmitLocalGet(5);
+        b.EmitLocalGet(3); b.EmitLocalGet(1); b.EmitLocalGet(5); b.WriteByte(0x6A); // start + i
+        b.EmitArrayGetU(charArrInfo.RawArrayTypeIdx);
+        b.EmitArraySet(WasmModulePlan.CharArrayTypeIdx);
+        b.EmitLocalGet(5); b.EmitI32Const(1); b.WriteByte(0x6A); b.EmitLocalSet(5);
+        b.EmitBr(0);
+        b.EmitEnd(); b.EmitEnd();
+        b.EmitEnd();
+
+        b.EmitI32Const(2);
+        b.EmitLocalGet(4);
+        b.EmitRefAsNonNull();
+        b.EmitStructNew(WasmModulePlan.StringTypeIdx);
         b.EmitEnd();
         return b;
     }
@@ -2033,7 +2084,7 @@ public sealed class WasmGcCompiler
             case ILOpCode.Newarr:
             {
                 var et = _plan.Asm.ResolveEntityType(ins.Token, s.GenCtx);
-                var arrInfo = _plan.Arrays[et.Key];
+                var arrInfo = _plan.GetArrayInfo(et);
                 b.EmitLocalSet(s.TmpI32A); // len
                 b.EmitI32Const(arrInfo.TypeId);
                 b.EmitLocalGet(s.TmpI32A);
@@ -2596,10 +2647,37 @@ public sealed class WasmGcCompiler
                     Pop(stack, 2); stack.Add(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)); return;
             }
         }
+        if (target.DeclaringType.FullName == "System.Math")
+        {
+            switch (target.MethodName)
+            {
+                case "Abs":      b.WriteByte(0x99); Pop(stack, 1); stack.Add(WasmValType.F64); return; // f64.abs
+                case "Ceiling":  b.WriteByte(0x9B); Pop(stack, 1); stack.Add(WasmValType.F64); return; // f64.ceil
+                case "Floor":    b.WriteByte(0x9C); Pop(stack, 1); stack.Add(WasmValType.F64); return; // f64.floor
+                case "Truncate": b.WriteByte(0x9D); Pop(stack, 1); stack.Add(WasmValType.F64); return; // f64.trunc
+                case "Round":    b.WriteByte(0x9E); Pop(stack, 1); stack.Add(WasmValType.F64); return; // f64.nearest
+                case "Sqrt":     b.WriteByte(0x9F); Pop(stack, 1); stack.Add(WasmValType.F64); return; // f64.sqrt
+            }
+        }
+        if (target.DeclaringType.FullName == "System.MathF")
+        {
+            switch (target.MethodName)
+            {
+                case "Abs":      b.WriteByte(0x8B); Pop(stack, 1); stack.Add(WasmValType.F32); return; // f32.abs
+                case "Ceiling":  b.WriteByte(0x8D); Pop(stack, 1); stack.Add(WasmValType.F32); return; // f32.ceil
+                case "Floor":    b.WriteByte(0x8E); Pop(stack, 1); stack.Add(WasmValType.F32); return; // f32.floor
+                case "Truncate": b.WriteByte(0x8F); Pop(stack, 1); stack.Add(WasmValType.F32); return; // f32.trunc
+                case "Round":    b.WriteByte(0x90); Pop(stack, 1); stack.Add(WasmValType.F32); return; // f32.nearest
+                case "Sqrt":     b.WriteByte(0x91); Pop(stack, 1); stack.Add(WasmValType.F32); return; // f32.sqrt
+            }
+        }
         if (target.DeclaringType.Kind == CilTypeKind.String)
         {
             switch (target.MethodName)
             {
+                case "FromChars":
+                    b.EmitCall(_plan.StringFromCharsFuncIdx);
+                    Pop(stack, 3); stack.Add(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)); return;
                 case "get_Length":
                     b.EmitRefCastNull(WasmModulePlan.StringTypeIdx);
                     b.EmitStructGet(WasmModulePlan.StringTypeIdx, 1);
@@ -2655,7 +2733,7 @@ public sealed class WasmGcCompiler
 
     private void EmitLdelem(WasmByteBuffer b, CilType et, MethodEmitState s)
     {
-        var ai = _plan.Arrays[et.Key];
+        var ai = _plan.GetArrayInfo(et);
         b.EmitLocalSet(s.TmpI32A); // index
         b.EmitRefCastNull(ai.WrapperStructTypeIdx);
         b.EmitStructGet(ai.WrapperStructTypeIdx, 1);
@@ -2673,7 +2751,7 @@ public sealed class WasmGcCompiler
 
     private void EmitStelem(WasmByteBuffer b, CilType et, MethodEmitState s)
     {
-        var ai = _plan.Arrays[et.Key];
+        var ai = _plan.GetArrayInfo(et);
         var valWt = WasmModulePlan.ToStackValType(et);
         if (et.Kind == CilTypeKind.Struct) b.EmitCall(_plan.Structs[et.Key].CloneFuncIdx);
         int valTmp = s.GetTmpLocal(valWt, false);

@@ -847,6 +847,93 @@ public static class DapDemo
             }
         }
 
+        // =========================================================================
+        // Suite 14: AvidScript 2.1A Gameplay BCL (Dictionary, HashSet, Math/MathF,
+        //           StringBuilder, C# 12 String Interpolation, Random, FVector/FTransform)
+        // =========================================================================
+        const string bclSrc = """
+            using System;
+            using System.Collections.Generic;
+            using System.Text;
+            using AvidScript;
+
+            public static class GameplayBclSuite
+            {
+                [AvidExport("test_dict_and_set")]
+                public static int TestDictAndSet()
+                {
+                    var stats = new Dictionary<string, int>();
+                    for (int i = 0; i < 40; i++)
+                    {
+                        stats[$"stat_{i}"] = i * 10;
+                    }
+                    stats["hp"] = 100;
+                    stats["armor"] = 50;
+                    stats["hp"] = 125; // overwrite
+                    bool removed = stats.Remove("stat_5");
+                    bool gone = !stats.ContainsKey("stat_5");
+                    bool got = stats.TryGetValue("hp", out int hp);
+
+                    var tags = new HashSet<string>();
+                    tags.Add("Enemy.Boss");
+                    tags.Add("State.Burning");
+                    bool dup = !tags.Add("Enemy.Boss");
+                    bool hasBurn = tags.Contains("State.Burning");
+
+                    return (removed && gone && got && dup && hasBurn && stats.Count == 41) ? hp + stats["armor"] + tags.Count : -1;
+                }
+
+                [AvidExport("test_math_and_3d")]
+                public static int TestMathAnd3D()
+                {
+                    double sq = Math.Sqrt(144.0); // 12
+                    float sqf = MathF.Sqrt(25.0f); // 5
+                    double sinHalfPi = Math.Sin(Math.PI * 0.5); // ~1.0
+                    double cosZero = Math.Cos(0.0); // ~1.0
+                    double atan45 = Math.Atan2(1.0, 1.0); // ~pi/4
+                    double p2 = Math.Pow(2.0, 10.0); // ~1024
+                    double dist = FVector.Distance(new FVector(0, 0, 0), new FVector(3, 4, 0)); // 5
+                    var fwd = new FRotator(0.0, 90.0, 0.0).ForwardVector(); // ~(0, 1, 0)
+                    var xf = new FTransform(FQuat.Identity, new FVector(10, 20, 30), new FVector(2, 2, 2));
+                    var pt = xf.TransformPosition(new FVector(1, 2, 3)); // (12, 24, 36)
+
+                    bool ok = Math.Abs(sq - 12.0) < 1e-9
+                        && MathF.Abs(sqf - 5.0f) < 1e-5f
+                        && Math.Abs(sinHalfPi - 1.0) < 1e-6
+                        && Math.Abs(cosZero - 1.0) < 1e-6
+                        && Math.Abs(atan45 - Math.PI * 0.25) < 1e-5
+                        && Math.Abs(p2 - 1024.0) < 1e-3
+                        && Math.Abs(dist - 5.0) < 1e-9
+                        && Math.Abs(fwd.Y - 1.0) < 1e-6
+                        && Math.Abs(pt.X - 12.0) < 1e-9 && Math.Abs(pt.Z - 36.0) < 1e-9;
+                    return ok ? 777 : 0;
+                }
+
+                [AvidExport("test_interp_and_str")]
+                public static int TestInterpAndStr()
+                {
+                    int hp = 85;
+                    float dist = 12.5f;
+                    string name = "Turret";
+                    string msg = $"Unit={name} HP={hp} Dist={dist:F1} Alive={true}";
+                    bool exact = msg == "Unit=Turret HP=85 Dist=12.5 Alive=True";
+                    bool hasSub = msg.Contains("HP=85") && msg.StartsWith("Unit=") && msg.EndsWith("True");
+                    string sub = msg.Substring(5, 6);
+                    var rng1 = new Random(42);
+                    var rng2 = new Random(42);
+                    bool detRng = rng1.Next(1000) == rng2.Next(1000) && rng1.Next(10, 20) >= 10;
+                    return (exact && hasSub && sub == "Turret" && detRng) ? msg.Length : -1;
+                }
+            }
+            """;
+        var bclRes = RunDualVmSuite(compiler, "GameplayBclSuite", bclSrc, new[]
+        {
+            ("test_dict_and_set", Array.Empty<int>(), 177), // 125 + 50 + 2
+            ("test_math_and_3d", Array.Empty<int>(), 777),
+            ("test_interp_and_str", Array.Empty<int>(), 38)
+        });
+        Console.WriteLine($"  [PASS] 14. Gameplay BCL (Dictionary, HashSet, Math/MathF, C# 12 Interpolation, FTransform) | {bclRes.WasmSizeBytes:N0} B | compile {bclRes.TotalMs:F1}ms");
+
         Console.WriteLine($"AvidScript2.Compiler tests: {_passed}/{_total} passed");
         return 0;
     }
