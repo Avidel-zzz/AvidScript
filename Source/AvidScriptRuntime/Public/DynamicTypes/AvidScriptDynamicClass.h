@@ -57,6 +57,22 @@ struct FAvidScriptDynamicClassSpec
 using FAvidScriptDynamicFunctionHandler = TFunction<void(UObject* Context, FFrame& Stack, RESULT_DECL)>;
 using FAvidScriptDynamicReinstanceCallback = TFunction<void(UClass* OldClass, UClass* NewClass)>;
 
+enum class EAvidScriptFastPropKind : uint8
+{
+	Other = 0,
+	Int32,
+	Int64,
+	Float,
+	Double,
+	Bool
+};
+
+struct FAvidScriptFastPropSlot
+{
+	int32 Offset = INDEX_NONE;
+	EAvidScriptFastPropKind Kind = EAvidScriptFastPropKind::Other;
+};
+
 /**
  * Pure-plugin runtime-synthesized UE UClass for AvidScript 2.0.
  * Enables zero-UHT, zero-C++-rebuild, zero-Editor-restart structural hot reload
@@ -75,11 +91,17 @@ public:
 	bool bHasScriptTick = false;
 	bool bHasScriptEndPlay = false;
 	TArray<FProperty*> OrderedScriptProperties;
+	TArray<FAvidScriptFastPropSlot> FastScriptPropertySlots;
 	TMap<FName, FAvidScriptDynamicFunctionHandler> FunctionHandlers;
 
 	FProperty* GetScriptPropertyByIndex(int32 PropIndex) const
 	{
 		return OrderedScriptProperties.IsValidIndex(PropIndex) ? OrderedScriptProperties[PropIndex] : nullptr;
+	}
+
+	FORCEINLINE const FAvidScriptFastPropSlot* GetFastScriptPropertySlot(int32 PropIndex) const
+	{
+		return FastScriptPropertySlots.IsValidIndex(PropIndex) ? &FastScriptPropertySlots[PropIndex] : nullptr;
 	}
 
 	void RegisterFunctionHandler(FName FunctionName, FAvidScriptDynamicFunctionHandler Handler);

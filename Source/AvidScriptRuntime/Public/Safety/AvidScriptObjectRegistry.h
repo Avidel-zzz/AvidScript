@@ -55,6 +55,32 @@ public:
 		FAvidScriptObjectHandleResult& OutResult,
 		bool bIncludeObjectPath = true) const;
 
+	/**
+	 * Inline zero-allocation fast path enforcing IDENTICAL {Slot, Generation} + bOccupied + IsValid(Obj)
+	 * safety checks as ResolveObject(), without FString result formatting on the happy path.
+	 */
+	FORCEINLINE UObject* ResolveObjectFast(const uint64 PackedHandle) const
+	{
+		const uint32 SlotId = static_cast<uint32>(PackedHandle & 0xffffffffull);
+		const uint32 Gen = static_cast<uint32>(PackedHandle >> 32);
+		if (UNLIKELY(SlotId == 0 || Gen == 0))
+		{
+			return nullptr;
+		}
+		const int32 SlotIndex = static_cast<int32>(SlotId - 1);
+		if (UNLIKELY(!Slots.IsValidIndex(SlotIndex)))
+		{
+			return nullptr;
+		}
+		const FSlot& Slot = Slots[SlotIndex];
+		if (UNLIKELY(!Slot.bOccupied || Slot.Generation != Gen))
+		{
+			return nullptr;
+		}
+		UObject* Obj = Slot.Object.Get();
+		return LIKELY(IsValid(Obj)) ? Obj : nullptr;
+	}
+
 	template <typename TObject>
 	TObject* ResolveObject(const FAvidScriptObjectHandle& Handle, FAvidScriptObjectHandleResult& OutResult) const
 	{

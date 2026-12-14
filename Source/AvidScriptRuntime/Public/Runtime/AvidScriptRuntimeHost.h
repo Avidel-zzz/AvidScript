@@ -127,6 +127,7 @@ public:
 
 private:
 	void BuildHostImports(TArray<struct FAvidScriptWasmHostImport>& OutImports, const FString& OwningModuleId = FString());
+	void BuildRawFastHostImports(TArray<struct FAvidScriptWasmRawHostImport>& OutRawImports);
 	UObject* ResolveHandleChecked(int64 PackedHandle, FString& OutTrapMessage) const;
 	FProperty* ResolveScriptPropertyChecked(int64 PackedHandle, int32 PropIndex, UObject*& OutObject, FString& OutTrapMessage) const;
 	void BindDynamicClassFunctions(

@@ -524,6 +524,25 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 
 	NewClass->Bind();
 	NewClass->StaticLink(true);
+
+	// Precompute O(1) direct member offsets & scalar kinds for sub-100ns direct property FFI
+	NewClass->FastScriptPropertySlots.SetNum(NewClass->OrderedScriptProperties.Num());
+	for (int32 i = 0; i < NewClass->OrderedScriptProperties.Num(); ++i)
+	{
+		FProperty* P = NewClass->OrderedScriptProperties[i];
+		FAvidScriptFastPropSlot& Slot = NewClass->FastScriptPropertySlots[i];
+		if (P == nullptr) continue;
+		Slot.Offset = P->GetOffset_ForInternal();
+		if (CastField<FIntProperty>(P) != nullptr)        Slot.Kind = EAvidScriptFastPropKind::Int32;
+		else if (CastField<FInt64Property>(P) != nullptr) Slot.Kind = EAvidScriptFastPropKind::Int64;
+		else if (CastField<FFloatProperty>(P) != nullptr) Slot.Kind = EAvidScriptFastPropKind::Float;
+		else if (CastField<FDoubleProperty>(P) != nullptr) Slot.Kind = EAvidScriptFastPropKind::Double;
+		else if (const FBoolProperty* BP = CastField<FBoolProperty>(P))
+		{
+			if (BP->IsNativeBool()) Slot.Kind = EAvidScriptFastPropKind::Bool;
+		}
+	}
+
 	NewClass->AssembleReferenceTokenStream(true);
 	NewClass->GetDefaultObject(); // Synthesize CDO first!
 	NewClass->UpdateCustomPropertyListForPostConstruction();
@@ -573,7 +592,10 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::RegisterOrUpdateClass(
 		NextGen = OldClass->StructuralGeneration + 1;
 		// Retire old class name so new UClass can claim the canonical FName cleanly
 		OldClass->ClassFlags |= (CLASS_NewerVersionExists | CLASS_Deprecated);
-		const FName RetiredName(*FString::Printf(TEXT("REINST_%s_Gen%u"), *Spec.ClassName.ToString(), OldClass->StructuralGeneration));
+		const FName RetiredName = MakeUniqueObjectName(
+			OuterPkg,
+			UAvidScriptDynamicClass::StaticClass(),
+			FName(*FString::Printf(TEXT("REINST_%s_Gen%u"), *Spec.ClassName.ToString(), OldClass->StructuralGeneration)));
 		OldClass->Rename(*RetiredName.ToString(), OuterPkg, REN_DontCreateRedirectors | REN_NonTransactional);
 	}
 
@@ -624,7 +646,10 @@ void FAvidScriptDynamicTypeRegistry::UnregisterClass(FName ClassName)
 			Cls->ClassFlags |= (CLASS_NewerVersionExists | CLASS_Deprecated);
 			if (UPackage* Pkg = GetOrCreateDynamicPackage())
 			{
-				const FName RetiredName(*FString::Printf(TEXT("REINST_UNREG_%s_%u"), *ClassName.ToString(), Cls->StructuralGeneration));
+				const FName RetiredName = MakeUniqueObjectName(
+					Pkg,
+					UAvidScriptDynamicClass::StaticClass(),
+					FName(*FString::Printf(TEXT("REINST_UNREG_%s_%u"), *ClassName.ToString(), Cls->StructuralGeneration)));
 				Cls->Rename(*RetiredName.ToString(), Pkg, REN_DontCreateRedirectors | REN_NonTransactional);
 			}
 			Cls->RemoveFromRoot();

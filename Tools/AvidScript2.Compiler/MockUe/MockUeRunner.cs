@@ -319,6 +319,29 @@ public sealed unsafe class MockUeRunner
                     state.Logs.Add(msg);
                 }
                 break;
+            case 19: // actor_get_loc_x(h) -> f64
+                vals[0].F64 = state.GetActor(vals[0].I64).LocX;
+                break;
+            case 20: // actor_get_loc_y(h) -> f64
+                vals[0].F64 = state.GetActor(vals[0].I64).LocY;
+                break;
+            case 21: // actor_get_loc_z(h) -> f64
+                vals[0].F64 = state.GetActor(vals[0].I64).LocZ;
+                break;
+            case 22: // actor_set_loc_xyz(h, x, y, z) -> i32
+            {
+                var a = state.GetActor(vals[0].I64);
+                a.LocX = vals[1].F64; a.LocY = vals[2].F64; a.LocZ = vals[3].F64;
+                vals[0].I32 = 1;
+                break;
+            }
+            case 23: // actor_add_offset_xyz(h, dx, dy, dz) -> i32
+            {
+                var a = state.GetActor(vals[0].I64);
+                a.LocX += vals[1].F64; a.LocY += vals[2].F64; a.LocZ += vals[3].F64;
+                vals[0].I32 = 1;
+                break;
+            }
             default:
                 vals[0].I32 = 0;
                 break;
@@ -428,6 +451,11 @@ public sealed unsafe class MockUeRunner
             Bind("actor_set_rotation", new[] { WASM_I64, WASM_I32 }, new[] { WASM_I32 }, 16);
             Bind("object_get_name", new[] { WASM_I64, WASM_I32, WASM_I32 }, new[] { WASM_I32 }, 17);
             Bind("log_info", new[] { WASM_I32, WASM_I32 }, Array.Empty<byte>(), 18);
+            Bind("actor_get_loc_x", new[] { WASM_I64 }, new[] { WASM_F64 }, 19);
+            Bind("actor_get_loc_y", new[] { WASM_I64 }, new[] { WASM_F64 }, 20);
+            Bind("actor_get_loc_z", new[] { WASM_I64 }, new[] { WASM_F64 }, 21);
+            Bind("actor_set_loc_xyz", new[] { WASM_I64, WASM_F64, WASM_F64, WASM_F64 }, new[] { WASM_I32 }, 22);
+            Bind("actor_add_offset_xyz", new[] { WASM_I64, WASM_F64, WASM_F64, WASM_F64 }, new[] { WASM_I32 }, 23);
 
             ThrowIfErr(wasmtime_linker_instantiate(linker, ctx, module, out var instance, out var instTrap), "instantiate");
             ThrowIfTrap(instTrap, "instantiate");

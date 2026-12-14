@@ -3,9 +3,11 @@
 #include "AiBridge/AvidScriptAiHttpServer.h"
 #include "Compiler/AvidScriptCompilerDaemonClient.h"
 #include "Compiler/AvidScriptWorkspaceWatcher.h"
+#include "Misc/CoreDelegates.h"
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 #include "ToolMenus.h"
+#include "Workspace/AvidScriptProjectPackager.h"
 #include "Workspace/AvidScriptWorkspaceScaffolder.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogAvidScript2Editor, Log, All);
@@ -109,6 +111,34 @@ namespace AvidScriptEditorMenuInternal
 							}
 						}
 					})));
+
+				Sub.AddMenuEntry(
+					TEXT("PackageShippingAot"),
+					NSLOCTEXT("AvidScript2", "PackageShippingAot", "Package AOT (.cwasm) for Shipping"),
+					NSLOCTEXT("AvidScript2", "PackageShippingAotTip", "Precompile Scripts/AvidScript into Content/AvidScript multi-arch .cwasm bundles for zero-JIT Shipping boot"),
+					FSlateIcon(),
+					FUIAction(FExecuteAction::CreateLambda([]()
+					{
+						const FString OutRoot = FPaths::Combine(FPaths::ProjectContentDir(), TEXT("AvidScript"));
+						const EAvidScriptAotTarget Targets[] = {
+							EAvidScriptAotTarget::Win64Baseline,
+							EAvidScriptAotTarget::Win64X86_64_v3,
+							EAvidScriptAotTarget::AndroidArm64,
+							EAvidScriptAotTarget::IosArm64
+						};
+						FAvidScriptPackageResult Res;
+						FString Err;
+						if (FAvidScriptProjectPackager::PackageWorkspaceDirectoryToAot(
+								GetDefaultWorkspaceDir(), OutRoot, TEXT("ProjectWorkspace"), MakeArrayView(Targets, 4), Res, Err))
+						{
+							UE_LOG(LogAvidScript2Editor, Log, TEXT("AvidScript 2.1 packaged %d scripts -> %s in %.1fms"),
+								Res.SourceFileCount, *Res.ManifestPath, Res.TotalMs);
+						}
+						else
+						{
+							UE_LOG(LogAvidScript2Editor, Error, TEXT("AvidScript 2.1 AOT packaging failed: %s"), *Err);
+						}
+					})));
 			}));
 	}
 }
@@ -117,6 +147,29 @@ void FAvidScriptEditorModule::StartupModule()
 {
 	UToolMenus::RegisterStartupCallback(
 		FSimpleMulticastDelegate::FDelegate::CreateStatic(&AvidScriptEditorMenuInternal::RegisterMenus));
+
+	// Auto-restore Scripts/AvidScript dynamic UClasses on Editor startup (skip unattended commandlets unless Scripts dir exists)
+	FCoreDelegates::OnPostEngineInit.AddLambda([]()
+	{
+		const FString ScriptsDir = AvidScriptEditorMenuInternal::GetDefaultWorkspaceDir();
+		if (!FPaths::DirectoryExists(ScriptsDir))
+		{
+			return;
+		}
+		int32 FileCount = 0;
+		FString Err;
+		if (FAvidScriptProjectPackager::TryAutoRestoreEditorWorkspace(ScriptsDir, TEXT("ProjectWorkspace"), FileCount, Err))
+		{
+			if (FileCount > 0)
+			{
+				UE_LOG(LogAvidScript2Editor, Log, TEXT("AvidScript 2.1 auto-restored %d script file(s) from %s."), FileCount, *ScriptsDir);
+			}
+		}
+		else
+		{
+			UE_LOG(LogAvidScript2Editor, Warning, TEXT("AvidScript 2.1 startup auto-restore skipped/failed: %s"), *Err);
+		}
+	});
 }
 
 void FAvidScriptEditorModule::ShutdownModule()

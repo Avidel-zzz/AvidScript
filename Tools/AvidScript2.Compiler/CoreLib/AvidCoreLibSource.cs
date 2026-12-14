@@ -1612,6 +1612,11 @@ namespace AvidScript
         [AvidImport("ue", "prop_set_rot3")] public static extern void PropSetRot3(long handle, int propIndex, int inOffset);
         [AvidImport("ue", "actor_get_location")] public static extern int ActorGetLocation(long handle, int outOffset);
         [AvidImport("ue", "actor_set_location")] public static extern int ActorSetLocation(long handle, int inOffset);
+        [AvidImport("ue", "actor_get_loc_x")] public static extern double ActorGetLocX(long handle);
+        [AvidImport("ue", "actor_get_loc_y")] public static extern double ActorGetLocY(long handle);
+        [AvidImport("ue", "actor_get_loc_z")] public static extern double ActorGetLocZ(long handle);
+        [AvidImport("ue", "actor_set_loc_xyz")] public static extern int ActorSetLocXYZ(long handle, double x, double y, double z);
+        [AvidImport("ue", "actor_add_offset_xyz")] public static extern int ActorAddOffsetXYZ(long handle, double dx, double dy, double dz);
         [AvidImport("ue", "actor_get_rotation")] public static extern int ActorGetRotation(long handle, int outOffset);
         [AvidImport("ue", "actor_set_rotation")] public static extern int ActorSetRotation(long handle, int inOffset);
         [AvidImport("ue", "actor_get_transform")] public static extern int ActorGetTransform(long handle, int outOffset);
@@ -1899,8 +1904,7 @@ namespace AvidScript
 
         public bool SetActorLocation(FVector location)
         {
-            UeScratch.WriteVector(UeScratch.HostOffset, location);
-            return UeHost.ActorSetLocation(NativeHandle, UeScratch.HostOffset) != 0;
+            return UeHost.ActorSetLocXYZ(NativeHandle, location.X, location.Y, location.Z) != 0;
         }
 
         public FRotator GetActorRotation()

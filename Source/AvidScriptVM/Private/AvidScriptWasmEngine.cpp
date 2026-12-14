@@ -283,6 +283,32 @@ void FinalizeHostImportTrampolineData(void* Env)
 {
 	delete static_cast<FHostImportTrampolineData*>(Env);
 }
+
+struct FRawHostImportTrampolineData
+{
+	FAvidScriptWasmRawCallback Fn = nullptr;
+	void* UserData = nullptr;
+};
+
+wasm_trap_t* RawHostImportTrampoline(
+	void* Env,
+	wasmtime_caller_t*,
+	wasmtime_val_raw_t* ArgsAndResults,
+	size_t NumArgsAndResults)
+{
+	const FRawHostImportTrampolineData* Data = static_cast<const FRawHostImportTrampolineData*>(Env);
+	const char* Err = Data->Fn(Data->UserData, reinterpret_cast<FAvidScriptWasmRawVal*>(ArgsAndResults), static_cast<int32>(NumArgsAndResults));
+	if (UNLIKELY(Err != nullptr))
+	{
+		return wasmtime_trap_new(Err, FCStringAnsi::Strlen(Err));
+	}
+	return nullptr;
+}
+
+void FinalizeRawHostImportTrampolineData(void* Env)
+{
+	delete static_cast<FRawHostImportTrampolineData*>(Env);
+}
 #endif
 } // namespace AvidScriptWasmEnginePrivate
 
@@ -604,7 +630,8 @@ TUniquePtr<FAvidScriptWasmInstance> FAvidScriptWasmInstance::Instantiate(
 	const TSharedRef<FAvidScriptWasmModule>& Module,
 	TConstArrayView<FAvidScriptWasmHostImport> HostImports,
 	const uint64 InitialEpochDeadline,
-	FString& OutError)
+	FString& OutError,
+	TConstArrayView<FAvidScriptWasmRawHostImport> RawHostImports)
 {
 	OutError.Reset();
 #if !AVIDSCRIPT_WITH_WASMTIME
@@ -667,6 +694,51 @@ TUniquePtr<FAvidScriptWasmInstance> FAvidScriptWasmInstance::Instantiate(
 			&AvidScriptWasmEnginePrivate::HostImportUncheckedTrampoline,
 			TrampolineData,
 			&AvidScriptWasmEnginePrivate::FinalizeHostImportTrampolineData);
+		wasm_functype_delete(FuncType);
+
+		if (DefineErr != nullptr)
+		{
+			OutError = AvidScriptWasmEnginePrivate::ConsumeWasmtimeError(DefineErr);
+			wasmtime_linker_delete(Linker);
+			wasmtime_store_delete(Store);
+			return nullptr;
+		}
+	}
+
+	// Register direct zero-overhead raw C host imports (3-instruction trampoline!)
+	for (const FAvidScriptWasmRawHostImport& RawImp : RawHostImports)
+	{
+		wasm_valtype_vec_t ParamVec{};
+		wasm_valtype_vec_new_uninitialized(&ParamVec, static_cast<size_t>(RawImp.Params.Num()));
+		for (int32 Index = 0; Index < RawImp.Params.Num(); ++Index)
+		{
+			ParamVec.data[Index] = AvidScriptWasmEnginePrivate::MakeWasmValType(RawImp.Params[Index]);
+		}
+
+		wasm_valtype_vec_t ResultVec{};
+		wasm_valtype_vec_new_uninitialized(&ResultVec, static_cast<size_t>(RawImp.Results.Num()));
+		for (int32 Index = 0; Index < RawImp.Results.Num(); ++Index)
+		{
+			ResultVec.data[Index] = AvidScriptWasmEnginePrivate::MakeWasmValType(RawImp.Results[Index]);
+		}
+
+		wasm_functype_t* FuncType = wasm_functype_new(&ParamVec, &ResultVec);
+		auto* RawData = new AvidScriptWasmEnginePrivate::FRawHostImportTrampolineData();
+		RawData->Fn = RawImp.RawCallback;
+		RawData->UserData = RawImp.UserData;
+
+		const FTCHARToUTF8 ModUtf8(*RawImp.ModuleName);
+		const FTCHARToUTF8 FnUtf8(*RawImp.FunctionName);
+		wasmtime_error_t* DefineErr = wasmtime_linker_define_func_unchecked(
+			Linker,
+			ModUtf8.Get(),
+			static_cast<size_t>(ModUtf8.Length()),
+			FnUtf8.Get(),
+			static_cast<size_t>(FnUtf8.Length()),
+			FuncType,
+			&AvidScriptWasmEnginePrivate::RawHostImportTrampoline,
+			RawData,
+			&AvidScriptWasmEnginePrivate::FinalizeRawHostImportTrampolineData);
 		wasm_functype_delete(FuncType);
 
 		if (DefineErr != nullptr)

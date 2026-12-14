@@ -182,6 +182,222 @@ FProperty* FAvidScriptRuntimeHost::ResolveScriptPropertyChecked(
 	return Prop;
 }
 
+void FAvidScriptRuntimeHost::BuildRawFastHostImports(TArray<FAvidScriptWasmRawHostImport>& OutRawImports)
+{
+	using K = EAvidScriptWasmValKind;
+	FAvidScriptObjectRegistry* RegistryPtr = &ObjectRegistry;
+
+	auto AddRaw = [&](const TCHAR* Name, TArray<K> Params, TArray<K> Results, FAvidScriptWasmRawCallback Fn)
+	{
+		FAvidScriptWasmRawHostImport Imp;
+		Imp.ModuleName = TEXT("ue");
+		Imp.FunctionName = Name;
+		Imp.Params = MoveTemp(Params);
+		Imp.Results = MoveTemp(Results);
+		Imp.RawCallback = Fn;
+		Imp.UserData = RegistryPtr;
+		OutRawImports.Add(MoveTemp(Imp));
+	};
+
+	auto ResolveFastPropPtr = [](void* UserData, int64 PackedHandle, int32 PropIdx, EAvidScriptFastPropKind ExpectedKind, void*& OutPtr) -> const char*
+	{
+		if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+		const FAvidScriptObjectRegistry* Reg = static_cast<const FAvidScriptObjectRegistry*>(UserData);
+		UObject* Obj = Reg->ResolveObjectFast(static_cast<uint64>(PackedHandle));
+		if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle in fast property FFI.";
+		const UAvidScriptDynamicClass* DynClass = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+		if (UNLIKELY(DynClass == nullptr)) return "Target UObject is not a UAvidScriptDynamicClass.";
+		const FAvidScriptFastPropSlot* Slot = DynClass->GetFastScriptPropertySlot(PropIdx);
+		if (UNLIKELY(Slot == nullptr || Slot->Offset < 0 || Slot->Kind != ExpectedKind)) return "Fast property index or type mismatch.";
+		OutPtr = reinterpret_cast<uint8*>(Obj) + Slot->Offset;
+		return nullptr;
+	};
+	(void)ResolveFastPropPtr; // helper pattern inlined in static lambdas below
+
+	// --- Sub-100ns Direct O(1) Member-Offset Scalar UPROPERTY Accessors (100% {Slot,Generation} checked!) ---
+	AddRaw(TEXT("prop_get_i32"), { K::I64, K::I32 }, { K::I32 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Int32)) return "Expected int32 script property.";
+			A[0].I32 = *reinterpret_cast<const int32*>(reinterpret_cast<const uint8*>(Obj) + S->Offset);
+			return nullptr;
+		});
+
+	AddRaw(TEXT("prop_set_i32"), { K::I64, K::I32, K::I32 }, {},
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Int32)) return "Expected int32 script property.";
+			*reinterpret_cast<int32*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = A[2].I32;
+			return nullptr;
+		});
+
+	AddRaw(TEXT("prop_get_i64"), { K::I64, K::I32 }, { K::I64 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Int64)) return "Expected int64 script property.";
+			A[0].I64 = *reinterpret_cast<const int64*>(reinterpret_cast<const uint8*>(Obj) + S->Offset);
+			return nullptr;
+		});
+
+	AddRaw(TEXT("prop_set_i64"), { K::I64, K::I32, K::I64 }, {},
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Int64)) return "Expected int64 script property.";
+			*reinterpret_cast<int64*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = A[2].I64;
+			return nullptr;
+		});
+
+	AddRaw(TEXT("prop_get_f32"), { K::I64, K::I32 }, { K::F32 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Float)) return "Expected float script property.";
+			A[0].F32 = *reinterpret_cast<const float*>(reinterpret_cast<const uint8*>(Obj) + S->Offset);
+			return nullptr;
+		});
+
+	AddRaw(TEXT("prop_set_f32"), { K::I64, K::I32, K::F32 }, {},
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Float)) return "Expected float script property.";
+			*reinterpret_cast<float*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = A[2].F32;
+			return nullptr;
+		});
+
+	AddRaw(TEXT("prop_get_f64"), { K::I64, K::I32 }, { K::F64 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Double)) return "Expected double script property.";
+			A[0].F64 = *reinterpret_cast<const double*>(reinterpret_cast<const uint8*>(Obj) + S->Offset);
+			return nullptr;
+		});
+
+	AddRaw(TEXT("prop_set_f64"), { K::I64, K::I32, K::F64 }, {},
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Double)) return "Expected double script property.";
+			*reinterpret_cast<double*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = A[2].F64;
+			return nullptr;
+		});
+
+	AddRaw(TEXT("prop_get_bool"), { K::I64, K::I32 }, { K::I32 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Bool)) return "Expected bool script property.";
+			A[0].I32 = (*reinterpret_cast<const bool*>(reinterpret_cast<const uint8*>(Obj) + S->Offset)) ? 1 : 0;
+			return nullptr;
+		});
+
+	AddRaw(TEXT("prop_set_bool"), { K::I64, K::I32, K::I32 }, {},
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			UObject* Obj = static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64));
+			if (UNLIKELY(Obj == nullptr)) return "Invalid or stale UObject handle.";
+			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
+			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
+			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Bool)) return "Expected bool script property.";
+			*reinterpret_cast<bool*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = (A[2].I32 != 0);
+			return nullptr;
+		});
+
+	// --- Register-Passed 64-bit LWC Actor Transform Fast Primitives (ZERO linear scratch roundtrip!) ---
+	AddRaw(TEXT("actor_get_loc_x"), { K::I64 }, { K::F64 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			AActor* Actor = Cast<AActor>(static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64)));
+			if (UNLIKELY(Actor == nullptr)) return "Invalid or stale AActor handle.";
+			A[0].F64 = Actor->GetActorLocation().X;
+			return nullptr;
+		});
+
+	AddRaw(TEXT("actor_get_loc_y"), { K::I64 }, { K::F64 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			AActor* Actor = Cast<AActor>(static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64)));
+			if (UNLIKELY(Actor == nullptr)) return "Invalid or stale AActor handle.";
+			A[0].F64 = Actor->GetActorLocation().Y;
+			return nullptr;
+		});
+
+	AddRaw(TEXT("actor_get_loc_z"), { K::I64 }, { K::F64 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			AActor* Actor = Cast<AActor>(static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64)));
+			if (UNLIKELY(Actor == nullptr)) return "Invalid or stale AActor handle.";
+			A[0].F64 = Actor->GetActorLocation().Z;
+			return nullptr;
+		});
+
+	AddRaw(TEXT("actor_set_loc_xyz"), { K::I64, K::F64, K::F64, K::F64 }, { K::I32 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			AActor* Actor = Cast<AActor>(static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64)));
+			if (UNLIKELY(Actor == nullptr)) return "Invalid or stale AActor handle.";
+			A[0].I32 = Actor->SetActorLocation(FVector(A[1].F64, A[2].F64, A[3].F64), false, nullptr, ETeleportType::TeleportPhysics) ? 1 : 0;
+			return nullptr;
+		});
+
+	AddRaw(TEXT("actor_add_offset_xyz"), { K::I64, K::F64, K::F64, K::F64 }, { K::I32 },
+		[](void* UD, FAvidScriptWasmRawVal* A, int32) -> const char*
+		{
+			if (UNLIKELY(!IsInGameThread())) return "UE fast FFI rejected off Game Thread.";
+			AActor* Actor = Cast<AActor>(static_cast<const FAvidScriptObjectRegistry*>(UD)->ResolveObjectFast(static_cast<uint64>(A[0].I64)));
+			if (UNLIKELY(Actor == nullptr)) return "Invalid or stale AActor handle.";
+			Actor->AddActorWorldOffset(FVector(A[1].F64, A[2].F64, A[3].F64), false, nullptr, ETeleportType::TeleportPhysics);
+			A[0].I32 = 1;
+			return nullptr;
+		});
+}
+
 void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>& OutImports, const FString& OwningModuleId)
 {
 	using K = EAvidScriptWasmValKind;
@@ -202,147 +418,7 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 		AddModuleImport(TEXT("ue"), Name, MoveTemp(Params), MoveTemp(Results), MoveTemp(Cb));
 	};
 
-	// --- O(1) Typed UPROPERTY Accessors ---
-	AddImport(TEXT("prop_get_i32"), { K::I64, K::I32 }, { K::I32 },
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FIntProperty* IntProp = CastField<FIntProperty>(Prop))
-			{
-				Res[0] = FAvidScriptWasmValue::MakeI32(IntProp->GetPropertyValue_InContainer(Obj));
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected int32.");
-			return false;
-		});
-
-	AddImport(TEXT("prop_set_i32"), { K::I64, K::I32, K::I32 }, {},
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FIntProperty* IntProp = CastField<FIntProperty>(Prop))
-			{
-				IntProp->SetPropertyValue_InContainer(Obj, Args[2].As.I32);
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected int32.");
-			return false;
-		});
-
-	AddImport(TEXT("prop_get_i64"), { K::I64, K::I32 }, { K::I64 },
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FInt64Property* Int64Prop = CastField<FInt64Property>(Prop))
-			{
-				Res[0] = FAvidScriptWasmValue::MakeI64(Int64Prop->GetPropertyValue_InContainer(Obj));
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected int64.");
-			return false;
-		});
-
-	AddImport(TEXT("prop_set_i64"), { K::I64, K::I32, K::I64 }, {},
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FInt64Property* Int64Prop = CastField<FInt64Property>(Prop))
-			{
-				Int64Prop->SetPropertyValue_InContainer(Obj, Args[2].As.I64);
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected int64.");
-			return false;
-		});
-
-	AddImport(TEXT("prop_get_f32"), { K::I64, K::I32 }, { K::F32 },
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FFloatProperty* FloatProp = CastField<FFloatProperty>(Prop))
-			{
-				Res[0] = FAvidScriptWasmValue::MakeF32(FloatProp->GetPropertyValue_InContainer(Obj));
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected float.");
-			return false;
-		});
-
-	AddImport(TEXT("prop_set_f32"), { K::I64, K::I32, K::F32 }, {},
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FFloatProperty* FloatProp = CastField<FFloatProperty>(Prop))
-			{
-				FloatProp->SetPropertyValue_InContainer(Obj, Args[2].As.F32);
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected float.");
-			return false;
-		});
-
-	AddImport(TEXT("prop_get_f64"), { K::I64, K::I32 }, { K::F64 },
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FDoubleProperty* DoubleProp = CastField<FDoubleProperty>(Prop))
-			{
-				Res[0] = FAvidScriptWasmValue::MakeF64(DoubleProp->GetPropertyValue_InContainer(Obj));
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected double.");
-			return false;
-		});
-
-	AddImport(TEXT("prop_set_f64"), { K::I64, K::I32, K::F64 }, {},
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FDoubleProperty* DoubleProp = CastField<FDoubleProperty>(Prop))
-			{
-				DoubleProp->SetPropertyValue_InContainer(Obj, Args[2].As.F64);
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected double.");
-			return false;
-		});
-
-	AddImport(TEXT("prop_get_bool"), { K::I64, K::I32 }, { K::I32 },
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Prop))
-			{
-				Res[0] = FAvidScriptWasmValue::MakeI32(BoolProp->GetPropertyValue_InContainer(Obj) ? 1 : 0);
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected bool.");
-			return false;
-		});
-
-	AddImport(TEXT("prop_set_bool"), { K::I64, K::I32, K::I32 }, {},
-		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
-		{
-			UObject* Obj = nullptr;
-			FProperty* Prop = ResolveScriptPropertyChecked(Args[0].As.I64, Args[1].As.I32, Obj, Trap);
-			if (const FBoolProperty* BoolProp = CastField<FBoolProperty>(Prop))
-			{
-				BoolProp->SetPropertyValue_InContainer(Obj, Args[2].As.I32 != 0);
-				return true;
-			}
-			if (Trap.IsEmpty()) Trap = TEXT("Property type mismatch: expected bool.");
-			return false;
-		});
-
+	// --- O(1) Typed UPROPERTY Accessors (non-scalar scratch helpers; hot scalars live in BuildRawFastHostImports!) ---
 	AddImport(TEXT("prop_get_str"), { K::I64, K::I32, K::I32, K::I32 }, { K::I32 },
 		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
 		{
@@ -924,17 +1000,13 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			}
 			const int64* Handles = reinterpret_cast<const int64*>(Mem.GetData() + HandlesOff);
 			double* OutVecs = reinterpret_cast<double*>(Mem.GetData() + OutVecsOff);
-			FAvidScriptObjectHandleResult HandleRes;
 			for (int32 i = 0; i < Count; ++i)
 			{
-				const FAvidScriptObjectHandle H = FAvidScriptObjectHandle::FromUInt64(static_cast<uint64>(Handles[i]));
-				UObject* Obj = ObjectRegistry.ResolveObject(H, HandleRes, false);
+				UObject* Obj = ObjectRegistry.ResolveObjectFast(static_cast<uint64>(Handles[i]));
 				AActor* Actor = Cast<AActor>(Obj);
-				if (Actor == nullptr)
+				if (UNLIKELY(Actor == nullptr))
 				{
-					Trap = HandleRes.ErrorMessage.IsEmpty()
-						? FString::Printf(TEXT("batch_read_locations[%d]: handle does not resolve to a live AActor."), i)
-						: HandleRes.ErrorMessage;
+					Trap = FString::Printf(TEXT("batch_read_locations[%d]: handle does not resolve to a live AActor."), i);
 					return false;
 				}
 				const FVector Loc = Actor->GetActorLocation();
@@ -976,17 +1048,13 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			}
 			const int64* Handles = reinterpret_cast<const int64*>(Mem.GetData() + HandlesOff);
 			const double* InVecs = reinterpret_cast<const double*>(Mem.GetData() + InVecsOff);
-			FAvidScriptObjectHandleResult HandleRes;
 			for (int32 i = 0; i < Count; ++i)
 			{
-				const FAvidScriptObjectHandle H = FAvidScriptObjectHandle::FromUInt64(static_cast<uint64>(Handles[i]));
-				UObject* Obj = ObjectRegistry.ResolveObject(H, HandleRes, false);
+				UObject* Obj = ObjectRegistry.ResolveObjectFast(static_cast<uint64>(Handles[i]));
 				AActor* Actor = Cast<AActor>(Obj);
-				if (Actor == nullptr)
+				if (UNLIKELY(Actor == nullptr))
 				{
-					Trap = HandleRes.ErrorMessage.IsEmpty()
-						? FString::Printf(TEXT("batch_write_locations[%d]: handle does not resolve to a live AActor."), i)
-						: HandleRes.ErrorMessage;
+					Trap = FString::Printf(TEXT("batch_write_locations[%d]: handle does not resolve to a live AActor."), i);
 					return false;
 				}
 				Actor->SetActorLocation(FVector(InVecs[i * 3 + 0], InVecs[i * 3 + 1], InVecs[i * 3 + 2]), false, nullptr, ETeleportType::TeleportPhysics);
@@ -1600,11 +1668,14 @@ bool FAvidScriptRuntimeHost::LoadOrReloadModule(
 
 	TArray<FAvidScriptWasmHostImport> HostImports;
 	BuildHostImports(HostImports, ModuleId);
+	TArray<FAvidScriptWasmRawHostImport> RawHostImports;
+	BuildRawFastHostImports(RawHostImports);
 	TUniquePtr<FAvidScriptWasmInstance> CandidateInstance = FAvidScriptWasmInstance::Instantiate(
 		CandidateModule.ToSharedRef(),
 		HostImports,
 		DefaultEpochDeadline,
-		OutError);
+		OutError,
+		RawHostImports);
 	if (!CandidateInstance.IsValid())
 	{
 		return false;
@@ -1727,11 +1798,14 @@ bool FAvidScriptRuntimeHost::LoadPrecompiledModule(
 
 	TArray<FAvidScriptWasmHostImport> HostImports;
 	BuildHostImports(HostImports, ModuleId);
+	TArray<FAvidScriptWasmRawHostImport> RawHostImports;
+	BuildRawFastHostImports(RawHostImports);
 	TUniquePtr<FAvidScriptWasmInstance> CandidateInstance = FAvidScriptWasmInstance::Instantiate(
 		CandidateModule.ToSharedRef(),
 		HostImports,
 		DefaultEpochDeadline,
-		OutError);
+		OutError,
+		RawHostImports);
 	if (!CandidateInstance.IsValid())
 	{
 		return false;
@@ -2074,11 +2148,14 @@ bool FAvidScriptRuntimeHost::ExecuteEphemeralProbe(
 
 	TArray<FAvidScriptWasmHostImport> HostImports;
 	BuildHostImports(HostImports, TEXT("__ephemeral_probe__"));
+	TArray<FAvidScriptWasmRawHostImport> RawHostImports;
+	BuildRawFastHostImports(RawHostImports);
 	TUniquePtr<FAvidScriptWasmInstance> ProbeInstance = FAvidScriptWasmInstance::Instantiate(
 		ProbeModule.ToSharedRef(),
 		HostImports,
 		DefaultEpochDeadline,
-		OutError);
+		OutError,
+		RawHostImports);
 	if (!ProbeInstance.IsValid())
 	{
 		return false;

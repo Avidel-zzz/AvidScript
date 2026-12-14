@@ -89,6 +89,30 @@ struct FAvidScriptWasmHostImport
 	FAvidScriptWasmHostCallback Callback;
 };
 
+/** 16-byte raw slot matching wasmtime_val_raw_t for zero-allocation direct C host imports. */
+union alignas(16) FAvidScriptWasmRawVal
+{
+	int32 I32;
+	int64 I64;
+	float F32;
+	double F64;
+	uint8 Pad[16];
+};
+static_assert(sizeof(FAvidScriptWasmRawVal) == 16, "FAvidScriptWasmRawVal must match wasmtime_val_raw_t size.");
+
+/** Plain C function pointer callback: zero TFunction/TArray/FString overhead on happy path. Returns nullptr on success, or static ASCII trap literal on failure. */
+using FAvidScriptWasmRawCallback = const char* (*)(void* UserData, FAvidScriptWasmRawVal* ArgsAndResults, int32 NumSlots);
+
+struct FAvidScriptWasmRawHostImport
+{
+	FString ModuleName;
+	FString FunctionName;
+	TArray<EAvidScriptWasmValKind> Params;
+	TArray<EAvidScriptWasmValKind> Results;
+	FAvidScriptWasmRawCallback RawCallback = nullptr;
+	void* UserData = nullptr;
+};
+
 class FAvidScriptWasmModule;
 class FAvidScriptWasmInstance;
 
@@ -162,7 +186,8 @@ public:
 		const TSharedRef<FAvidScriptWasmModule>& Module,
 		TConstArrayView<FAvidScriptWasmHostImport> HostImports,
 		uint64 InitialEpochDeadline,
-		FString& OutError);
+		FString& OutError,
+		TConstArrayView<FAvidScriptWasmRawHostImport> RawHostImports = {});
 
 	bool HasExport(const FString& ExportName) const;
 
