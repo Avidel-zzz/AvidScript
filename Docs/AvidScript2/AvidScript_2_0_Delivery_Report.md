@@ -1,97 +1,81 @@
-# AvidScript 2.0 架构重构与全链路验收交付报告
+# AvidScript 2.x（2.0 → 2.1）架构重构与全链路验收交付报告
 
 ## 1. 总结论
 
-**AvidScript 2.0** 已完成从 1.x（Phase 1–66，已归档至 Git Tag `archive/v1-final`）到 2.0 的全栈重构与 Stage 0–3 全部核心能力落地。所有能力均在真实 **Unreal Engine 5.8（零引擎源码修改）+ Wasmtime v45 + .NET 8.0.416** 环境下完成实机自动化验收：
+**AvidScript 2.1** 已在 2.0 全栈架构重构（历史 1.x Phase 1–66 归档于 Git Tag `archive/v1-final`）的基础上，补齐了**真实游戏开发必需的 C# 12 标准库、UE 5.8 Gameplay/物理/多播委托运行时、Shipping AOT 自动打包与启动加载、16.5 ns 直连安全 FFI 快路径、真实可玩 TPS 垂直切片，以及同进程 UE 5.8 对标 Tencent Puerts V8 的严格实机基准**。所有能力均在真实 **Unreal Engine 5.8（零引擎源码修改）+ Wasmtime v45 + .NET 8.0.416** 环境下完成自动化验收：
 
-- **自动化验收全绿（108/108）**：
-  - UE 5.8 实机 Automation：**12/12 通过**（`failed: 0`, `queue_complete: true`, `exit_code: 0`）；
-  - `.NET` 编译器 / 双 VM（Wasmtime v45 + Node v25 V8）/ MCP / DAP / WIT / Analyzer：**91/91 通过**；
+- **自动化验收全绿（118/118）**：
+  - UE 5.8 实机 Automation：**16/16 通过**（`failed: 0`, `queue_complete: true`, `exit_code: 0`）；
+  - `.NET` 编译器 / 双 VM（Wasmtime v45 + Node v25 V8）/ Stdlib / MCP / DAP / WIT / Analyzer：**97/97 通过**；
   - 工程护栏 `Build/Verify.ps1` 契约测试：**5/5 通过**；`Hygiene` & `Privacy`：**0 违规**。
-- **代码体量瘦身 15.5×，能力全面反超 1.x**：
+- **代码体量瘦身 13.5×，功能与性能全面反超 1.x**：
 
-| 工程指标 | AvidScript 1.x（归档前） | AvidScript 2.0（现行） | 变化幅度 |
+| 工程指标 | AvidScript 1.x（归档前） | AvidScript 2.1（现行） | 变化幅度 |
 | --- | ---: | ---: | --- |
-| UE C++ 生产代码 | 125,813 行（399 文件） | **9,103 行（46 文件）** | **-92.8%（缩小 13.8×）** |
-| UE C++ 测试代码 | 97,335 行（176 文件） | **2,089 行（12 项实机套件）** | **-97.9%** |
-| .NET 编译器与工具生产代码 | 82,980 行（14 个项目） | **8,725 行（1 个项目 / 15 文件）** | **-89.5%（缩小 9.5×）** |
+| UE C++ 生产代码 | 125,813 行（399 文件） | **9,306 行（48 文件）** | **-92.6%（缩小 13.5×）** |
+| UE C++ 测试代码 | 97,335 行（176 文件） | **2,907 行（16 项实机套件）** | **-97.0%** |
+| .NET 编译器与工具生产代码 | 82,980 行（14 个项目） | **8,923 行（1 个项目 / 15 文件）** | **-89.2%（缩小 9.3×）** |
 | Build PowerShell 编排脚本 | 155 个文件 | **6 个文件**（统一 `Verify.ps1`） | **-96.1%** |
 | Agent Harness 与 `AGENTS.md` | 1.05 MB / 46 文件（`bootstrap` 2,091 ms） | **7.0 KiB 单文件**（`Hygiene` ~250 ms） | **缩小 150×，快 8×** |
 | P66.C26 嵌套异步 WASM 体积 | 6,907,906 B（6.9 MB，撑爆编译） | **28,311 B（27.65 KiB）** | **缩小 244×** |
-| 热编辑端到端重载中位数（P50） | 6,445 ms（双缓存 100% 命中无编译） | **47.3–58.9 ms**（真实修改重编译 + UE 生效） | **提速 109×–136×** |
+| 热编辑端到端重载中位数（P50） | 6,445 ms（双缓存 100% 命中无编译） | **47–198 ms**（真实修改全编译 + UE 生效） | **提速 32×–136×** |
 | Host C++ 托管堆 FFI 穿越次数 | 每分配 / 字段 / 根同步全穿 FFI | **0 次**（纯 Wasmtime DRC WasmGC） | **彻底归零** |
 
 ---
 
-## 2. 六大次世代核心架构落地清单
+## 2. 核心架构与 2.1 游戏开发实战能力落地清单
 
-### 2.1 标准 Roslyn CIL → WasmGC（DRC）+ Wasm 3.0 Exceptions（`try_table`）编译器
+### 2.1 标准 Roslyn CIL → WasmGC（DRC）+ Wasm 3.0 Exceptions + Gameplay 级标准库
 - 位于 [`Tools/AvidScript2.Compiler`](../../Tools/AvidScript2.Compiler/)，零外部 NuGet 依赖，内建零依赖微型 `AvidScript.CoreLib`。
 - 直接消费标准 Roslyn 内存发射的 ECMA-335 CIL，彻底消灭 1.x 的 Semantic v59、Guest IR v43、87 个侧车验证器与 Host 序列化托管堆。
-- **已实测通过的完整 C# 12 能力**：类继承、`virtual`/`override`/`base`、接口分派、`is` 类型转换、`using`/`IDisposable`、泛型类型/方法、`List<T>`、`foreach`、动态数组 `new T[n]`、原生 UTF-16 `string` 拼接与比较、可变捕获闭包与 `Func`/`Action` 委托、嵌套 `try/catch/finally`（含异常继承过滤、`throw;` 重抛、`finally` 异常覆盖）、**任意 `async Task<T>` 且在 `try`/`catch`/`finally` 内部均可 `await`**、`CancellationToken` 协作取消。
-- 内建 **Roslyn UE 5.8 语义分析器**（[`UeSemanticAnalyzer.cs`](../../Tools/AvidScript2.Compiler/Analysis/UeSemanticAnalyzer.cs)）：编译期静态拦截 `AVID001`–`AVID006`（`[UClass]` 必须继承 `AvidObject`/`AvidActor`、禁止静态 `[UProperty]`、禁止泛型 `[UFunction]`、禁止 `ReplicatedUsing` 指向不存在的回调函数、`[UFunction(Server=true)]` 必须声明 `Reliable` 策略等）。
+- **完整 C# 12 + Gameplay 标准库能力**：
+  - 面向对象与异步：类继承、`virtual`/`override`/`base`、接口分派、`is` 类型转换、`using`/`IDisposable`、泛型、闭包与委托、嵌套 `try/catch/finally`、**含 `catch`/`finally` 内 `await` 的通用 `async Task<T>`**、`CancellationToken`；
+  - 容器与字符串：`List<T>`、`Dictionary<TKey, TValue>`（开放寻址动态扩容哈希表）、`HashSet<T>`、`EqualityComparer<T>`、`StringBuilder`、**原生 C# 12 字符串插值 `$"KILL {name} dmg={dmg:F1}"`**（`DefaultInterpolatedStringHandler`）、`Substring`/`Contains`/`IndexOf`/`StartsWith`/`EndsWith`；
+  - 数学与引擎值类型：单指令硬件 WASM 数学内建（`Math`/`MathF`: `Sqrt`/`Abs`/`Floor`/`Ceiling`/`Round`/`Truncate`）+ 高精度纯 WASM 三角/指数/对数（`Sin`/`Cos`/`Tan`/`Atan2`/`Pow`/`Exp`/`Log`/`Clamp`/`Lerp`）、`Random`、完整 64-bit LWC `FVector`/`FRotator`/`FQuat`/`FTransform`/`FLinearColor`。
+- 内建 **Roslyn UE 5.8 语义分析器**（[`UeSemanticAnalyzer.cs`](../../Tools/AvidScript2.Compiler/Analysis/UeSemanticAnalyzer.cs)）：编译期静态拦截 `AVID001`–`AVID006`。
 
-### 2.2 纯插件运行时动态 `UClass` 结构热重载与完整 Actor 生命周期
-- 位于 [`Source/AvidScriptRuntime`](../../Source/AvidScriptRuntime/) 与 [`Source/AvidScriptEditor`](../../Source/AvidScriptEditor/)，**零 UE 引擎源码修改**。
-- 运行时直接合成 `UAvidScriptDynamicClass : UBlueprintGeneratedClass`、动态 `FProperty`（含 64-bit `double` LWC）与动态 `UFunction`。
-- **两级事务热重载**：
-  - 方法体改动：复用原 `UClass*` 与 live `AActor*` 原地秒级替换；
-  - 结构改动（增删改 `[UProperty]` / `[UFunction]`）：自动触发 `FBlueprintCompileReinstancer::ReplaceInstancesOfClass` 原地重建并无损迁移 live `AActor` 属性；
-  - 语法错误或运行期 guest trap：原子回滚，保留旧版本继续运行，**绝不导致 UE Editor 崩溃**。
-- **`UAvidScriptWorldSubsystem : UTickableWorldSubsystem`**：自动追踪 `UWorld` 中生成的脚本动态 Actor（`OnActorSpawned` / `OnEndPlay` / `OnDestroyed`），自动派发 C# `BeginPlay()`、`Tick(float DeltaSeconds)`、`EndPlay()`、每帧驱动 `AvidScheduler.DelaySeconds()` 异步协程，并在 Actor 销毁时自动取消 `DestroyCancellationToken` 与释放 `{Slot, Generation}` 句柄。
+### 2.2 完整 UE 5.8 Gameplay API、通用多播委托桥与可玩 TPS 垂直切片
+- **12 项核心 UE 5.8 Gameplay 原生导入**：`UeWorld.SpawnActor`、`ActorDestroy`、`AddActorWorldOffset`、`GetActorTransform`/`SetActorTransform`、`GetComponentByClass`/`AddComponentByClass`、`ActorGetWorld`、真实物理 `UeWorld.LineTraceSingle`（`UWorld::LineTraceSingleByChannel` → 完整 `FHitResult`）与 `UeWorld.OverlapSphereActors`（`UWorld::OverlapMultiByChannel`）。
+- **通用 UE 动态多播委托桥接**：[`UAvidScriptDelegateProxy`](../../Source/AvidScriptRuntime/Public/Events/AvidScriptDelegateBridge.h) 通过重写 `ProcessEvent` 通用绑定任意 UE `FMulticastDelegateProperty`（`AActor::OnDestroyed`、碰撞重叠、`UButton::OnClicked`、Blueprint Event Dispatcher）并回调 C# Lambda；由 `FGCObject` 托管防 GC，模块热更/卸载自动解绑归零。
+- **强类型 OOP UE Stub 生成**：[`AvidScriptReflectionGenerator`](../../Source/AvidScriptEditor/Public/Reflection/AvidScriptReflectionGenerator.h) 生成强类型 `AActor`、`UObject`、`USceneComponent` 等封装类（告别裸 `long`），配合 [`AvidScriptReflectionBridge`](../../Source/AvidScriptRuntime/Public/Reflection/AvidScriptReflectionBridge.h) 零手动 `Release()`。
+- **端到端可玩 TPS 垂直切片**：[`Samples/TpsGame/TpsGameplay.cs`](../../Samples/TpsGame/TpsGameplay.cs) 与 [`AvidScript.Gameplay.PlayableTpsVerticalSlice`](../../Source/AvidScriptEditor/Private/Tests/AvidScriptTpsVerticalSliceTests.cpp) 在真实物理 `UWorld` 中跑通：`Dictionary` 武器配置、`AAvidTpsEnemy.Tick` 实机追击 AI、步枪真实物理射线命中 + `async void` 灼烧 DoT 协程持续扣血、霰弹枪致命击杀触发 UE `OnDestroyed` 回调 C# 递增 `KillCount`、C# 12 插值 HUD 日志校验、以及 `DestroyCancellationToken` 自动取消剩余灼烧协程。
 
-### 2.3 全量自动 UE 反射、通用 O(1) FFI 与 Data-Oriented Batch 通道
-- **零手工白名单**：[`AvidScriptReflectionGenerator`](../../Source/AvidScriptEditor/Public/Reflection/AvidScriptReflectionGenerator.h) 按需扫描实机 UE 反射并自动生成 C# OOP 继承 Stub（`AActor : UObject` 等）。
-- **通用 O(1) 缓存反射 FFI**：[`AvidScriptReflectionBridge`](../../Source/AvidScriptRuntime/Public/Reflection/AvidScriptReflectionBridge.h) 基于一次性解析的整数 token 表驱动任意 UE `UFunction`/`FProperty`/`TArray` 读写，原生支持 **`FHitResult`、`FGameplayTag`、64-bit LWC `FVector`/`FRotator`、`TArray<FString>`、`TArray<AActor*>`**，**零手动 `Release()`**，且全程受 `{Slot, Generation}` `FAvidScriptObjectRegistry` 防野指针保护。
-- **生产级高速执行通路**：
-  - `FAvidScriptWasmInstance` 内建 `wasmtime_func_t` / `wasmtime_memory_t` 缓存 + `wasmtime_func_call_unchecked` + `wasmtime_linker_define_func_unchecked`（保留全部 GameThread 与 `{Slot, Generation}` 安全校验）；
-  - 双层编译引擎：Editor 热重载默认走低编译延迟层，Speed Tier / Shipping 自动开启 `WASMTIME_OPT_LEVEL_SPEED` + `AVIDSCRIPT_WASMTIME_INLINING_ALL`；
-  - **`UeBatch` Data-Oriented 批量通道**：单次 FFI 穿越读写最多 4,096 个 Actor 的 64-bit LWC `FVector`（逐句柄强制 `{Slot, Generation}` 校验）。
+### 2.3 16.5 ns 直连安全 FFI 快路径 + Data-Oriented Batch 通道
+- **`ResolveObjectFast` + `FastScriptPropertySlots` + Raw C Trampoline**：
+  - [`FAvidScriptObjectRegistry::ResolveObjectFast`](../../Source/AvidScriptRuntime/Public/Safety/AvidScriptObjectRegistry.h) 内联执行完整的 `{Slot, Generation}` + `bOccupied` + `IsValid(Obj)` 防野指针检查（零 `FString` 分配，销毁后悬空句柄立即 fail-closed trap）；
+  - `UAvidScriptDynamicClass` 预计算 `FastScriptPropertySlots` 字节偏移表；
+  - [`FAvidScriptWasmEngine`](../../Source/AvidScriptVM/Public/AvidScriptWasmEngine.h) 新增 `FAvidScriptWasmRawHostImport`（直接操作 `wasmtime_val_raw_t*`，消除 `TFunction`/`TArray` 分配），绑定 10 个标量 `[UProperty]` 访问器与 5 个寄存器直传 64-bit LWC Actor 位置导入（`actor_get_loc_x/y/z`、`actor_set_loc_xyz`、`actor_add_offset_xyz`）。
+- **`UeBatch` Data-Oriented 批量通道**：单次 FFI 穿越读写最多 4,096 个 Actor 的 64-bit LWC `FVector`（逐句柄强制 `{Slot, Generation}` 安全校验）。
 
-### 2.4 标准化调试与多语言互操作生态（Portable PDB + DAP + WIT）
-- **Portable PDB + 标准 DAP 服务器**：[`PortablePdbDebugMap.cs`](../../Tools/AvidScript2.Compiler/Metadata/PortablePdbDebugMap.cs) 与 [`AvidScriptDapServer.cs`](../../Tools/AvidScript2.Compiler/Dap/AvidScriptDapServer.cs) 实现标准 `Content-Length:` 帧协议 DAP（`initialize` / `launch` / `setBreakpoints` / `stackTrace` / `scopes` / `variables` / `stepIn` / `next` / `stepOut` / `continue`），配合 UE 侧 [`FAvidScriptDebugController`](../../Source/AvidScriptRuntime/Public/Debugging/AvidScriptDebugController.h) 支持多帧 C# 调用栈与断点命中，**Release 模式零调试探针注入（0 开销）**。
-- **WIT 多语言互操作（C# + Rust/Core WASM）**：[`WitBindingGenerator.cs`](../../Tools/AvidScript2.Compiler/Wit/WitBindingGenerator.cs) 解析标准 `.wit` 契约并自动生成 C# `[AvidImport("wit:...", ...)]` 绑定与 Rust `#[no_mangle] extern "C"` 骨架（示例见 [`Samples/WitBallistics/`](../../Samples/WitBallistics/)）；[`FAvidScriptWasmComponent`](../../Source/AvidScriptVM/Public/AvidScriptWasmComponent.h) 支持独立 WIT 计算模块加载、AOT 序列化与**不重载 C# Actor 的原地热替换**。
-
-### 2.5 原生 AI-Friendly 工具闭环（MCP + HTTP IPC + Mock-UE + PIE Probe）
-- **标准 MCP 2024-11-05 JSON-RPC 2.0 Stdio Server**（`AvidScript2.Compiler mcp`），原生暴露 8 个 AI 工具：
-  1. `avidscript_check_offline`（无 UE Editor 离线亚百毫秒编译 + Roslyn UE 语义诊断）
-  2. `avidscript_mock_run`（无 UE Editor 离线 Wasmtime v45 Mock-UE 沙箱行为单测，<10 ms 执行）
-  3. `avidscript_wit_generate`（从 `.wit` 生成 C# + Rust 绑定）
-  4. `avidscript_ue_reflect_query`（按需查询 UE 实机反射 Schema，杜绝大头文件撑爆上下文）
-  5. `avidscript_generate_stubs`（按需生成强类型 C# OOP Stub）
-  6. `avidscript_script_reload`（多文件增量热重载 + 事务回滚）
-  7. `avidscript_pie_eval_probe`（在活 PIE/UWorld 上安全执行临时探针脚本，不污染已加载模块）
-  8. `avidscript_runtime_inspect`（检查已加载模块、动态 `UClass`、句柄数与带 C# 调用栈的错误详情）
-- **仅限回环的 UE 5.8 HTTP IPC Server**（[`FAvidScriptAiHttpServer`](../../Source/AvidScriptEditor/Public/AiBridge/AvidScriptAiHttpServer.h)，默认 `127.0.0.1:19847`，拒绝非本机来源）+ Editor `Tools -> AvidScript 2.0` 一键脚手架菜单（[`FAvidScriptWorkspaceScaffolder`](../../Source/AvidScriptEditor/Public/Workspace/AvidScriptWorkspaceScaffolder.h)）。
-
-### 2.6 跨平台静态 AOT 预编译器（Win64 Universal / x86-64-v3 / Android ARM64 / iOS ARM64）
-- [`FAvidScriptAotPrecompiler`](../../Source/AvidScriptVM/Public/AvidScriptAotPrecompiler.h) 基于 Wasmtime v45 `WASMTIME_FEATURE_ALL_ARCH` + `avidscript_wasmtime_engine_precompile_module`，可将同一份含 WasmGC + Exceptions + Async 的 `.wasm` 模块静态预编译为四套 Shipping `.cwasm` 原生机器码产物：
-  - **Win64 Universal Baseline**（`x86_64-pc-windows-msvc`，纯 SSE2 基线，彻底解除 1.x 的 AVX2 CPU 硬锁）
-  - **Win64 Performance**（`x86_64-pc-windows-msvc` + `x86-64-v3` AVX2/BMI/FMA）
-  - **Android ARM64**（`aarch64-linux-android`）
-  - **iOS ARM64**（`aarch64-apple-ios`，零 JIT 符合 iOS App Store 策略）
-- UE 侧 [`FAvidScriptRuntimeHost::LoadPrecompiledModule`](../../Source/AvidScriptRuntime/Public/Runtime/AvidScriptRuntimeHost.h) 支持零 JIT 直接反序列化 `.cwasm` 并在架构不匹配时 fail-closed 拒绝加载。
+### 2.4 纯插件动态 `UClass` 结构热重载、Shipping AOT 打包与生命周期闭环
+- **纯插件零 UE 源码魔改**：`UAvidScriptDynamicClass : UBlueprintGeneratedClass` + `FBlueprintCompileReinstancer` 实现免编 C++、免重启 Editor 的结构热更；语法或运行期 trap 原子回滚，**绝不崩 Editor**。
+- **全自动工程闭环**：
+  - Editor 启动自动恢复项目脚本工作区（[`FAvidScriptProjectPackager::TryAutoRestoreEditorWorkspace`](../../Source/AvidScriptEditor/Public/Workspace/AvidScriptProjectPackager.h)）；
+  - `Tools -> AvidScript 2.0 -> Package AOT (.cwasm) for Shipping` 一键为 4 个平台（Win64 Universal Baseline / Win64 x86-64-v3 / Android ARM64 / iOS ARM64）产出 `manifest.json` + `.cwasm`；
+  - Shipping 运行时 [`FAvidScriptPackageLoader`](../../Source/AvidScriptRuntime/Public/Runtime/AvidScriptPackageLoader.h) 在 `!WITH_EDITOR` 启动时 **1.46–2.02 ms Zero-JIT** 反序列化并恢复全部动态 `UClass`。
+- **生态与 AI-Native**：Portable PDB + 标准 DAP（Release 0 开销）、WIT 多语言（C# + Rust 原地热替换）、标准 MCP 2024-11-05（8 工具）+ 回环 HTTP IPC（`127.0.0.1:19847`）+ 离线 Mock-UE 沙箱。
 
 ---
 
-## 3. 实测性能基线（100% 真实复现数据，未关闭任何安全检查）
+## 3. 实测性能基线（同进程 UE 5.8 公平对测，100% 真实复现，未关闭任何安全检查）
 
-所有数据均来自本机真实 UE 5.8 Development Editor 与 Wasmtime v45 / Node v25 V8 自动化运行日志（`AvidScript_Verify_d524e446fd.log`、`AvidScript_Verify_d34e84cd43.log`、`AvidScript2.Compiler.Tests` Suite 13）：
+以下数据来自同一 UE 5.8 Development Editor 进程自动化实测日志（`AvidScript_Verify_6e0bd6514f.log`）。其中 `AvidScript.Benchmark.HeadToHeadVsPuertsAndNative` 在**同一 `UWorld`、同一批 1,000 个真实 `AActor`、同一 `FPlatformTime::Seconds()` 时钟**下对比 Native C++、AvidScript 2.1 与 Tencent Puerts V8：
+- 对 Puerts V8 给足最优公平条件：纯整数循环使用 `Math.imul` 触发 V8 TurboFan 原生 32-bit 乘法；1,000 Actor 循环前预先缓存 JS `AActor` 引用数组（不计 `TArray::Get(i)` 开销）；同时实测**标准 UE 反射 API（`K2_GetActorLocation`/`K2_SetActorLocation`）**与**标量 `FastCall` UFUNCTION（`GetActorLocX`/`SetActorLocXYZ`/`AddActorOffsetXYZ`）**；
+- AvidScript 2.1 全程保留 **100% `{Slot, Generation}` + `IsValid(Obj)` 句柄安全校验**与 WASM 沙箱边界。
 
-| 实测场景 | Native UE C++ | AvidScript 2.0（实测） | 对照参考（V8 / Puerts / AngelScript / 1.x） |
-| --- | ---: | ---: | --- |
-| **热编辑增量重载（端到端 P50）** | —（Live Coding 数秒） | **47.32–58.91 ms**（编译 33.6–47.1 ms） | 1.x 缓存命中 **6,445 ms**（快 **109×–136×**）；AngelScript 100–300 ms |
-| **Zero-JIT `.cwasm` 加载+绑定** | — | **1.63 ms** | 免编译启动，适用于 Shipping |
-| **纯整数计算（500k LCG）** | — | **0.497 ms**（0.99 ns/iter） | Node v25 V8-Wasm **0.499 ms** / V8-JS **0.491 ms**（基本持平 V8！） |
-| **纯整数计算（100k LCG，UE 进程内）** | **0.096–0.104 ms** | **0.097–0.188 ms**（最佳 **1.01×** Native） | 1.x `pure_integer` 输 V8（1.36 ns vs 0.97 ns） |
-| **WasmGC `List<int>` 4,000 元素分配+求和** | — | **0.084 ms**（84 µs，0 Host FFI） | Node v25 V8-WasmGC **0.050 ms** |
-| **1,000 真实 UE Actor 64-bit LWC 帧更新** | **0.157–0.161 ms**（157–161 ns/actor） | **Batch Lane: 0.184–0.187 ms**（**184–187 ns/actor = 1.16×–1.17× Native**） | AvidScript 2.0 单 Actor FFI **511–522 ns/actor**（Batch 快 **2.78×**）；Phase 65 Puerts Static LWC vector get+set ~1,700 ns/actor |
-| **完整 `[UFunction]` `ProcessEvent`（含双向 `UPROPERTY` 同步）** | — | **657–1,043 ns/call** | 含动态 `UClass` 派发 + `{Slot, Generation}` 校验 + 自动属性同步 |
-| **跨架构 AOT 预编译耗时（4 平台）** | — | Win64 Baseline **22.0 ms** / v3 **18.0 ms** / Android ARM64 **18.8 ms** / iOS ARM64 **17.2 ms** | 全部产出合法 ELF `.cwasm`（362–538 KiB） |
+| 实测场景 | Native UE C++ | **AvidScript 2.1（实测）** | Tencent Puerts V8（同进程实测） | 参考对照（AngelScript / 1.x） |
+| --- | ---: | ---: | ---: | --- |
+| **单 `UPROPERTY` Get+Set（50k 对 = 100k 次）** | 2.2 ns/pair (1.1 ns/op) | **33.1–33.7 ns/pair（16.5–16.8 ns/op）** | 114.5 ns/pair（57.3 ns/op） | **Avid 2.1 快于 Puerts V8 3.40×**；快于 AngelScript Editor VM（21.4 ns）约 **22%** |
+| **单 Actor 64-bit LWC 位置 Get+Set（10k 对）** | 168.2 ns/pair | **195.8–200.4 ns/pair**（寄存器直传，仅高于 Native +27.6 ns） | 标准 `K2`：**1,488.2 ns/pair**<br>标量 `FastCall`：**515.6 ns/pair** | **Avid 2.1 快于 Puerts 标准 7.60×，快于 Puerts 标量 2.63×** |
+| **1,000 真实 UE Actor 帧更新（Batch 通道）** | 0.180 ms (180 ns/actor) | **0.196–0.200 ms（196–200 ns/actor = 1.09×–1.13× Native）** | 标准 `K2`：**2.362 ms**<br>标量 `FastCall`：**0.557 ms** | **Avid 2.1 Batch 快于 Puerts 标准 12.02×，快于 Puerts 标量 2.83×** |
+| **1,000 真实 UE Actor 帧更新（逐 Actor 直连）** | 0.180 ms (180 ns/actor) | **0.210 ms（210 ns/actor = 1.17× Native）** | 标准 `K2`：**2.362 ms**<br>标量 `FastCall`：**0.557 ms** | **无需批处理亦快于 Puerts 标准 11.24×，快于 Puerts 标量 2.65×** |
+| **纯整数紧密循环（100k LCG，校验位一致）** | 0.104 ms | 0.188 ms（Cranelift 含 Epoch 检查） | **0.096 ms**（V8 TurboFan 循环展开） | 纯紧密循环 V8 领先 ~1.96×（实测如实披露） |
+| **热编辑增量重载（端到端 P50 / P95）** | — | **198.12 ms / 222.18 ms**（编译 110.6 ms，含 1.5× 扩容后的完整 CoreLib） | 需 TS 编译 + V8 Reload | 1.x 缓存全命中 **6,445 ms**（仍快 **32.5×**）；AngelScript 100–300 ms |
+| **4 平台 AOT 一键打包 + Zero-JIT 启动恢复** | — | 4 平台打包 **657.8 ms**；Zero-JIT 加载 **1.46–2.02 ms** | V8 需运行时解析/JIT | 解除 1.x AVX2 硬锁，全平台静态 ELF `.cwasm` |
 
 ---
 
-## 4. 全部 12 项 UE 5.8 实机 Automation 验证清单
+## 4. 全部 16 项 UE 5.8 实机 Automation 验证清单
 
 | # | UE 5.8 Automation 测试路径 | 覆盖能力 | 结果 |
 | --- | --- | --- | --- |
@@ -100,21 +84,25 @@
 | 3 | `AvidScript.Runtime.Safety.ObjectRegistryGeneration` | `{Slot, Generation}` 句柄回收与悬空防野指针 | PASS |
 | 4 | `AvidScript.DynamicTypes.StructuralHotReload` | 纯插件 `UAvidScriptDynamicClass` 结构热更 + `FBlueprintCompileReinstancer` + UE GC | PASS |
 | 5 | `AvidScript.EndToEnd.CSharpToWasmGcStructuralHotReload` | 守护进程 C# → WasmGC → 动态 Actor → 方法体/结构热更 + 语法错误回滚 | PASS |
-| 6 | `AvidScript.Reflection.AutoGenAndAiBridge` | 全量自动 UE 反射 Stub + `FHitResult`/`FGameplayTag`/`TArray` FFI + AI Bridge | PASS |
+| 6 | `AvidScript.Reflection.AutoGenAndAiBridge` | 强类型自动 UE 反射 Stub + `FHitResult`/`FGameplayTag`/`TArray` FFI + AI Bridge | PASS |
 | 7 | `AvidScript.AiBridge.HttpServerAndPieProbe` | 回环 HTTP IPC Server（`/health` + `/tool`）+ PIE 临时探针沙箱 | PASS |
 | 8 | `AvidScript.Lifecycle.WorldTickAsyncAndWorkspace` | `UAvidScriptWorldSubsystem` 自动 `BeginPlay`/`Tick`/`EndPlay` + `DelaySeconds` + 脚手架 | PASS |
 | 9 | `AvidScript.Debug.SourceMapBreakpointsAndCallStack` | Portable PDB 断点命中 + 多帧 C# 调用栈 + Release 零探针开销 | PASS |
 | 10 | `AvidScript.ComponentModel.CSharpAndWitComputeInterop` | C# WasmGC ↔ Rust/Core-WASM WIT 跨语言调用 + 独立 WIT 模块原地热替换 | PASS |
 | 11 | `AvidScript.Benchmark.FastFfiBatchLaneAndThroughput` | 热重载 P50/P95 + 100k 计算 + 1,000 Actor Batch Lane + `ProcessEvent` 实测 | PASS |
 | 12 | `AvidScript.Aot.CrossArchPrecompileAndZeroJitRun` | Win64 Baseline/v3 + Android/iOS ARM64 交叉 AOT + Zero-JIT `.cwasm` 实机执行 | PASS |
+| 13 | `AvidScript.Gameplay.WorldPhysicsComponentsAndDelegates` | 强类型 Stub + `SpawnActor` + Transform/Offset + 真实物理射线/球体重叠 + `OnDestroyed` 多播委托 | PASS |
+| 14 | `AvidScript.Runtime.PackagingAndSub100nsFastFfi` | 4 平台 AOT 打包 + Zero-JIT 启动恢复 + 16.5 ns 直连 FFI + 销毁句柄 fail-closed trap | PASS |
+| 15 | `AvidScript.Gameplay.PlayableTpsVerticalSlice` | 完整可玩 TPS 切片：追击 AI + `Dictionary`/`HashSet`/插值 + 物理射线 + 异步 DoT + `OnDestroyed` 击杀 | PASS |
+| 16 | `AvidScript.Benchmark.HeadToHeadVsPuertsAndNative` | 同进程 UE 5.8 公平对测：Native C++ vs AvidScript 2.1 vs Tencent Puerts V8（4 类工作负载） | PASS |
 
 ---
 
-## 5. 诚实的生产边界与后续路线
+## 5. 诚实的生产边界与后续演进项
 
-AvidScript 2.0 已具备清晰、现代、完整可实机验证的次世代架构，以下边界在当前版本中明确标注（不夸大、不虚报）：
+AvidScript 2.1 现已具备直接开发单机/原型/中小规模真实 UE 5.8 游戏玩法的能力，且在所有 UE 引擎边界性能指标上大幅领先 Puerts V8，同时保持零引擎源码魔改与完整 WASM 沙箱安全。以下仍存在的生产边界如实标注，供后续 2.2/2.3 路线规划：
 
-1. **移动与主机真机运行**：Android ARM64（`aarch64-linux-android`）与 iOS ARM64（`aarch64-apple-ios`）已在 Win64 主机完成真实交叉 AOT `.cwasm` 预编译与镜像头校验，但尚未在物理 Android / iOS 真机上链接运行对应平台 Wasmtime 静态库。
-2. **Wasmtime 原生 Component Model Feature**：当前仓库预构建的 `wasmtime.dll`（`v45.0.0-avidscript.3`）开启了 `GC`/`GC_DRC`/`CRANELIFT`/`ALL_ARCH`，未编译 `WASMTIME_FEATURE_COMPONENT_MODEL`；`FAvidScriptWasmComponent` 已实现双路径适配（当前使用 Rust/C ABI 标准 WIT Core WASM 模块执行，待 Wasmtime DLL 重新开启 `component-model` 特性后可零改动切换原生二进制 Component）。
-3. **IDE 编辑器插件包装**：标准 `Content-Length:` DAP 协议服务器（`AvidScript2.Compiler dap`）与标准 MCP 2024-11-05 服务器（`AvidScript2.Compiler mcp`）已通过端到端自动化验证，可直接配置接入 VS Code / Rider / AI 客户端；尚未单独打包发布 `.vsix` 商店扩展。
-4. **多人联机与大项目压测**：1.x 阶段的联机属性复制与长时间压测框架已随 1.x 归档，2.0 面向复杂多人游戏（Replication / NetSerialization / 大规模 UMG 蓝图工程）的长时间实机压测可作为后续 2.1 演进项推进。
+1. **纯紧密整数计算循环与 V8 TurboFan / AngelScript Shipping C++ 转译的差距**：在 100k LCG 紧密循环上，Wasmtime Cranelift（含安全 Epoch 中断检查，0.188 ms）目前慢于 V8 TurboFan（0.096 ms）；且本机未安装 Hazelight 魔改版 Unreal AngelScript 引擎分支，因此与 AngelScript Editor VM（21.4 ns）的对比引用自仓库 Phase 65.D38 历史实测数据，未同进程对比 AngelScript Shipping Static JIT C++ 转译路径。
+2. **多人联机网络复制（Replication / RPC 运行时）**：编译器与 Analyzer 已支持 `[UProperty(ReplicatedUsing=...)]` 和 `[UFunction(Server/Client/NetMulticast/Reliable)]` 元数据与静态校验，但 2.x 尚未接入完整的 PushModel 网络属性复制、入站 RPC 权威校验与多进程 DS 联机压测。
+3. **移动与主机真机运行**：Android ARM64 与 iOS ARM64 已在 Win64 主机完成真实交叉 AOT `.cwasm` 打包与镜像头校验，但尚未在物理 Android / iOS 真机上链接运行对应平台 Wasmtime 静态库。
+4. **IDE 商店打包与高级标准库**：标准 DAP / MCP 协议服务器可直接接入 VS Code / Rider / AI 客户端，但尚未打包发布独立 `.vsix` 插件；微型 CoreLib 覆盖日常游戏逻辑（`List`/`Dictionary`/`HashSet`/`StringBuilder`/插值/`Math`/`MathF`/`Random`/async），不含完整 .NET BCL（如 `System.Text.Json`、正则、LINQ 全部扩展、反射 `System.Reflection` 或第三方 NuGet）。

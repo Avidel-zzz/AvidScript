@@ -1692,6 +1692,7 @@ namespace AvidScript
     public class AvidObject
     {
         public long NativeHandle;
+        internal bool __AvidIsDestroyed;
 
         public AvidObject() { }
         public AvidObject(long handle) { NativeHandle = handle; }
@@ -1856,6 +1857,7 @@ namespace AvidScript
 
         public void __CancelDestroyToken()
         {
+            __AvidIsDestroyed = true;
             if (_destroyCts != null) _destroyCts.Cancel();
         }
 
@@ -1864,7 +1866,11 @@ namespace AvidScript
         public virtual void EndPlay() { }
 
         public long GetWorldHandle() => UeHost.ActorGetWorld(NativeHandle);
-        public bool DestroyActor() => UeHost.ActorDestroy(NativeHandle) != 0;
+        public bool DestroyActor()
+        {
+            __AvidIsDestroyed = true;
+            return UeHost.ActorDestroy(NativeHandle) != 0;
+        }
         public bool AddActorWorldOffset(FVector delta, bool sweep = false) => UeHost.ActorAddWorldOffset(NativeHandle, delta.X, delta.Y, delta.Z, sweep ? 1 : 0) != 0;
 
         public FTransform GetActorTransform()

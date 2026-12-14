@@ -149,7 +149,7 @@ void FAvidScriptEditorModule::StartupModule()
 		FSimpleMulticastDelegate::FDelegate::CreateStatic(&AvidScriptEditorMenuInternal::RegisterMenus));
 
 	// Auto-restore Scripts/AvidScript dynamic UClasses on Editor startup (skip unattended commandlets unless Scripts dir exists)
-	FCoreDelegates::OnPostEngineInit.AddLambda([]()
+	FCoreDelegates::GetOnPostEngineInit().AddLambda([]()
 	{
 		const FString ScriptsDir = AvidScriptEditorMenuInternal::GetDefaultWorkspaceDir();
 		if (!FPaths::DirectoryExists(ScriptsDir))

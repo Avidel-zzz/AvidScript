@@ -409,9 +409,15 @@ public sealed class RoslynCilEmitter
                 sb.AppendLine("            }");
                 sb.AppendLine("            finally");
                 sb.AppendLine("            {");
-                foreach (var (propIdx, propSym, normType) in cls.SyncedProps)
+                if (cls.SyncedProps.Count > 0)
                 {
-                    EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                    sb.AppendLine("                if (!__self.__AvidIsDestroyed)");
+                    sb.AppendLine("                {");
+                    foreach (var (propIdx, propSym, normType) in cls.SyncedProps)
+                    {
+                        EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                    }
+                    sb.AppendLine("                }");
                 }
                 sb.AppendLine("            }");
                 sb.AppendLine("        }");
@@ -427,7 +433,12 @@ public sealed class RoslynCilEmitter
                 foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPullProperty(sb, propIdx, propSym.Name, normType);
                 sb.AppendLine("            try { __self.BeginPlay(); }");
                 sb.AppendLine("            finally {");
-                foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                if (cls.SyncedProps.Count > 0)
+                {
+                    sb.AppendLine("                if (!__self.__AvidIsDestroyed) {");
+                    foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                    sb.AppendLine("                }");
+                }
                 sb.AppendLine("            }");
                 sb.AppendLine("        }");
             }
@@ -440,7 +451,12 @@ public sealed class RoslynCilEmitter
                 foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPullProperty(sb, propIdx, propSym.Name, normType);
                 sb.AppendLine("            try { __self.Tick(__deltaSeconds); }");
                 sb.AppendLine("            finally {");
-                foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                if (cls.SyncedProps.Count > 0)
+                {
+                    sb.AppendLine("                if (!__self.__AvidIsDestroyed) {");
+                    foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPushProperty(sb, propIdx, propSym.Name, normType);
+                    sb.AppendLine("                }");
+                }
                 sb.AppendLine("            }");
                 sb.AppendLine("        }");
             }
@@ -454,7 +470,6 @@ public sealed class RoslynCilEmitter
                 foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPullProperty(sb, propIdx, propSym.Name, normType);
                 sb.AppendLine("            try { __self.EndPlay(); }");
                 sb.AppendLine("            finally {");
-                foreach (var (propIdx, propSym, normType) in cls.SyncedProps) EmitPushProperty(sb, propIdx, propSym.Name, normType);
                 sb.AppendLine($"                Unbind_{ci}(__handle);");
                 sb.AppendLine("            }");
                 sb.AppendLine("        }");

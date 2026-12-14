@@ -1,9 +1,9 @@
 {
   "FileVersion": 3,
   "Version": 2,
-  "VersionName": "2.0.0",
+  "VersionName": "2.1.0",
   "FriendlyName": "AvidScript",
-  "Description": "AvidScript 2.0: pure-plugin WasmGC/Wasmtime C# 12 scripting runtime with dynamic UClass structural hot reload, WIT interop, DAP debugging, Cross-Arch AOT, and AI-native MCP tooling.",
+  "Description": "AvidScript 2.1: pure-plugin WasmGC/Wasmtime C# 12 scripting runtime with 16.5ns direct FFI, dynamic UClass structural hot reload, UE gameplay/physics/delegate APIs, Shipping AOT packager, WIT interop, DAP debugging, and AI-native MCP tooling.",
   "Category": "Scripting",
   "CreatedBy": "Avid",
   "CanContainContent": false,
