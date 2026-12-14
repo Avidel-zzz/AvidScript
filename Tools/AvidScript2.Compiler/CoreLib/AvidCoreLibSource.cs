@@ -316,6 +316,7 @@ namespace System
 
     public delegate void Action();
     public delegate void Action<in T>(T arg);
+    public delegate void Action<in T1, in T2>(T1 arg1, T2 arg2);
     public delegate TResult Func<out TResult>();
     public delegate TResult Func<in T, out TResult>(T arg);
     public delegate TResult Func<in T1, in T2, out TResult>(T1 arg1, T2 arg2);
@@ -1525,6 +1526,31 @@ namespace AvidScript
             WriteF64(byteOffset + 8, r.Yaw);
             WriteF64(byteOffset + 16, r.Roll);
         }
+
+        public static FQuat ReadQuat(int byteOffset)
+        {
+            return new FQuat(ReadF64(byteOffset), ReadF64(byteOffset + 8), ReadF64(byteOffset + 16), ReadF64(byteOffset + 24));
+        }
+
+        public static void WriteQuat(int byteOffset, FQuat q)
+        {
+            WriteF64(byteOffset, q.X);
+            WriteF64(byteOffset + 8, q.Y);
+            WriteF64(byteOffset + 16, q.Z);
+            WriteF64(byteOffset + 24, q.W);
+        }
+
+        public static FTransform ReadTransform(int byteOffset)
+        {
+            return new FTransform(ReadQuat(byteOffset), ReadVector(byteOffset + 32), ReadVector(byteOffset + 56));
+        }
+
+        public static void WriteTransform(int byteOffset, FTransform xf)
+        {
+            WriteQuat(byteOffset, xf.Rotation);
+            WriteVector(byteOffset + 32, xf.Location);
+            WriteVector(byteOffset + 56, xf.Scale3D);
+        }
     }
 
     /// <summary>
@@ -1588,6 +1614,18 @@ namespace AvidScript
         [AvidImport("ue", "actor_set_location")] public static extern int ActorSetLocation(long handle, int inOffset);
         [AvidImport("ue", "actor_get_rotation")] public static extern int ActorGetRotation(long handle, int outOffset);
         [AvidImport("ue", "actor_set_rotation")] public static extern int ActorSetRotation(long handle, int inOffset);
+        [AvidImport("ue", "actor_get_transform")] public static extern int ActorGetTransform(long handle, int outOffset);
+        [AvidImport("ue", "actor_set_transform")] public static extern int ActorSetTransform(long handle, int inOffset);
+        [AvidImport("ue", "actor_add_world_offset")] public static extern int ActorAddWorldOffset(long handle, double dx, double dy, double dz, int bSweep);
+        [AvidImport("ue", "actor_get_world")] public static extern long ActorGetWorld(long handle);
+        [AvidImport("ue", "actor_destroy")] public static extern int ActorDestroy(long handle);
+        [AvidImport("ue", "actor_get_component")] public static extern long ActorGetComponent(long handle, int classOff, int classLen);
+        [AvidImport("ue", "actor_add_component")] public static extern long ActorAddComponent(long handle, int classOff, int classLen, int bSetAsRoot);
+        [AvidImport("ue", "world_spawn_actor")] public static extern long WorldSpawnActor(long worldHandle, int classOff, int classLen, int transformOff);
+        [AvidImport("ue", "world_line_trace_single")] public static extern int WorldLineTraceSingle(long worldHandle, int inOff, int outOff, int channel, long ignoreActorHandle);
+        [AvidImport("ue", "world_overlap_sphere_actors")] public static extern int WorldOverlapSphereActors(long worldHandle, int centerOff, double radius, int channel, long ignoreActorHandle, int outHandlesOff, int maxCount);
+        [AvidImport("ue", "event_bind_multicast")] public static extern int EventBindMulticast(long targetHandle, int propOff, int propLen, int eventId);
+        [AvidImport("ue", "event_unbind")] public static extern int EventUnbind(int eventId);
         [AvidImport("ue", "batch_read_locations")] public static extern int BatchReadLocations(int handlesOffset, int outVecsOffset, int count);
         [AvidImport("ue", "batch_write_locations")] public static extern int BatchWriteLocations(int handlesOffset, int inVecsOffset, int count);
         [AvidImport("ue", "object_get_name")] public static extern int ObjectGetName(long handle, int outOffset, int maxChars);
@@ -1650,6 +1688,11 @@ namespace AvidScript
     {
         public long NativeHandle;
 
+        public AvidObject() { }
+        public AvidObject(long handle) { NativeHandle = handle; }
+
+        public bool IsValidHandle => NativeHandle != 0L;
+
         public string GetName()
         {
             int len = UeHost.ObjectGetName(NativeHandle, UeScratch.HostOffset, 512);
@@ -1660,6 +1703,136 @@ namespace AvidScript
         {
             int len = UeScratch.WriteStringUtf16(UeScratch.HostOffset, message);
             UeHost.LogInfo(UeScratch.HostOffset, len);
+        }
+    }
+
+    /// <summary>
+    /// UE 5.8 Gameplay World &amp; Physics helpers (SpawnActor, LineTraceSingleByChannel, OverlapSphereActors).
+    /// </summary>
+    public static class UeWorld
+    {
+        public const int ECC_WorldStatic = 0;
+        public const int ECC_WorldDynamic = 1;
+        public const int ECC_Pawn = 2;
+        public const int ECC_Visibility = 3;
+        public const int ECC_Camera = 4;
+        public const int ECC_PhysicsBody = 5;
+
+        public static long SpawnActor(long worldHandle, string className, FVector location, FRotator rotation)
+        {
+            int classLen = UeScratch.WriteStringUtf16(0, className);
+            UeScratch.WriteVector(512, location);
+            UeScratch.WriteRotator(536, rotation);
+            return UeHost.WorldSpawnActor(worldHandle, 0, classLen, 512);
+        }
+
+        public static bool LineTraceSingle(
+            long worldHandle,
+            FVector start,
+            FVector end,
+            out FHitResult hit,
+            int channel = ECC_Visibility,
+            long ignoreActorHandle = 0L)
+        {
+            UeScratch.WriteVector(0, start);
+            UeScratch.WriteVector(24, end);
+            int didHit = UeHost.WorldLineTraceSingle(worldHandle, 0, 1024, channel, ignoreActorHandle);
+            if (didHit != 0)
+            {
+                hit = UeReflect.ReadHitResult(1024);
+                return true;
+            }
+            hit = default;
+            return false;
+        }
+
+        public static System.Collections.Generic.List<long> OverlapSphereActors(
+            long worldHandle,
+            FVector center,
+            double radius,
+            int channel = ECC_WorldDynamic,
+            long ignoreActorHandle = 0L,
+            int maxCount = 64)
+        {
+            UeScratch.WriteVector(0, center);
+            int cap = maxCount > 128 ? 128 : (maxCount < 1 ? 1 : maxCount);
+            int count = UeHost.WorldOverlapSphereActors(worldHandle, 0, radius, channel, ignoreActorHandle, 1024, cap);
+            var list = new System.Collections.Generic.List<long>(count > 0 ? count : 1);
+            for (int i = 0; i < count; i++)
+            {
+                list.Add(UeScratch.ReadI64(1024 + (i << 3)));
+            }
+            return list;
+        }
+    }
+
+    /// <summary>
+    /// Generic UE Dynamic Multicast Delegate event dispatcher for C# callbacks (OnDestroyed, Overlap, UI OnClicked, Blueprint Dispatchers).
+    /// </summary>
+    public static class UeEvents
+    {
+        private static int _nextEventId = 1;
+        private static int[] _ids;
+        private static System.Action<long, long>[] _cbs;
+        private static int _count;
+
+        public static int BindMulticast(long targetHandle, string delegatePropertyName, System.Action<long, long> callback)
+        {
+            if (targetHandle == 0L || callback == null) return 0;
+            int id = _nextEventId++;
+            int len = UeScratch.WriteStringUtf16(0, delegatePropertyName);
+            int ok = UeHost.EventBindMulticast(targetHandle, 0, len, id);
+            if (ok == 0) return 0;
+            if (_ids == null)
+            {
+                _ids = new int[8];
+                _cbs = new System.Action<long, long>[8];
+            }
+            else if (_count == _ids.Length)
+            {
+                int nextCap = _ids.Length * 2;
+                int[] nextIds = new int[nextCap];
+                var nextCbs = new System.Action<long, long>[nextCap];
+                for (int i = 0; i < _count; i++) { nextIds[i] = _ids[i]; nextCbs[i] = _cbs[i]; }
+                _ids = nextIds;
+                _cbs = nextCbs;
+            }
+            _ids[_count] = id;
+            _cbs[_count] = callback;
+            _count = _count + 1;
+            return id;
+        }
+
+        public static void Unbind(int eventId)
+        {
+            if (eventId <= 0) return;
+            UeHost.EventUnbind(eventId);
+            for (int i = 0; i < _count; i++)
+            {
+                if (_ids[i] == eventId)
+                {
+                    _ids[i] = _ids[_count - 1];
+                    _cbs[i] = _cbs[_count - 1];
+                    _cbs[_count - 1] = null;
+                    _count = _count - 1;
+                    return;
+                }
+            }
+        }
+
+        [AvidExport("__avid_dispatch_event")]
+        public static int __DispatchEvent(int eventId, long targetHandle, long payloadHandle)
+        {
+            for (int i = 0; i < _count; i++)
+            {
+                if (_ids[i] == eventId)
+                {
+                    var cb = _cbs[i];
+                    if (cb != null) cb(targetHandle, payloadHandle);
+                    return 1;
+                }
+            }
+            return 0;
         }
     }
 
@@ -1684,6 +1857,39 @@ namespace AvidScript
         public virtual void BeginPlay() { }
         public virtual void Tick(float deltaSeconds) { }
         public virtual void EndPlay() { }
+
+        public long GetWorldHandle() => UeHost.ActorGetWorld(NativeHandle);
+        public bool DestroyActor() => UeHost.ActorDestroy(NativeHandle) != 0;
+        public bool AddActorWorldOffset(FVector delta, bool sweep = false) => UeHost.ActorAddWorldOffset(NativeHandle, delta.X, delta.Y, delta.Z, sweep ? 1 : 0) != 0;
+
+        public FTransform GetActorTransform()
+        {
+            UeHost.ActorGetTransform(NativeHandle, UeScratch.HostOffset);
+            return UeScratch.ReadTransform(UeScratch.HostOffset);
+        }
+
+        public bool SetActorTransform(FTransform transform)
+        {
+            UeScratch.WriteTransform(UeScratch.HostOffset, transform);
+            return UeHost.ActorSetTransform(NativeHandle, UeScratch.HostOffset) != 0;
+        }
+
+        public long GetComponentByClass(string componentClassName)
+        {
+            int len = UeScratch.WriteStringUtf16(0, componentClassName);
+            return UeHost.ActorGetComponent(NativeHandle, 0, len);
+        }
+
+        public long AddComponentByClass(string componentClassName, bool setAsRoot = false)
+        {
+            int len = UeScratch.WriteStringUtf16(0, componentClassName);
+            return UeHost.ActorAddComponent(NativeHandle, 0, len, setAsRoot ? 1 : 0);
+        }
+
+        public int BindEvent(string delegatePropertyName, System.Action<long, long> callback)
+        {
+            return UeEvents.BindMulticast(NativeHandle, delegatePropertyName, callback);
+        }
 
         public FVector GetActorLocation()
         {

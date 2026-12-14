@@ -18,7 +18,7 @@ namespace AvidScriptReflectGenInternal
 		FString Kind; // "i32", "i64", "f32", "f64", "bool", "str", "vec3", "rot3", "hit", "obj"
 	};
 
-	static FCSharpTypeMapping MapPropertyToCSharp(const FProperty* Prop)
+	static FCSharpTypeMapping MapPropertyToCSharp(const FProperty* Prop, const TSet<UClass*>* GeneratedClasses = nullptr)
 	{
 		FCSharpTypeMapping M;
 		if (Prop == nullptr) return M;
@@ -33,9 +33,19 @@ namespace AvidScriptReflectGenInternal
 		{
 			M.bSupported = true; M.CSharpType = TEXT("string"); M.Kind = TEXT("str"); return M;
 		}
-		if (CastField<FObjectPropertyBase>(Prop) != nullptr)
+		if (const FObjectPropertyBase* ObjProp = CastField<FObjectPropertyBase>(Prop))
 		{
-			M.bSupported = true; M.CSharpType = TEXT("long"); M.Kind = TEXT("obj"); return M;
+			M.bSupported = true;
+			M.Kind = TEXT("obj");
+			if (GeneratedClasses != nullptr && ObjProp->PropertyClass != nullptr && GeneratedClasses->Contains(ObjProp->PropertyClass))
+			{
+				M.CSharpType = FString(ObjProp->PropertyClass->GetPrefixCPP()) + ObjProp->PropertyClass->GetName();
+			}
+			else
+			{
+				M.CSharpType = TEXT("AvidScript.AvidObject");
+			}
+			return M;
 		}
 		if (const FStructProperty* SP = CastField<FStructProperty>(Prop))
 		{
@@ -325,7 +335,7 @@ bool FAvidScriptReflectionGenerator::GenerateCSharpStubsForClasses(
 			for (TFieldIterator<FProperty> PIt(Func); PIt && (PIt->PropertyFlags & CPF_Parm); ++PIt)
 			{
 				const FProperty* Parm = *PIt;
-				const auto Map = AvidScriptReflectGenInternal::MapPropertyToCSharp(Parm);
+				const auto Map = AvidScriptReflectGenInternal::MapPropertyToCSharp(Parm, &Visited);
 				if (!Map.bSupported)
 				{
 					bAllSupported = false;
@@ -388,7 +398,7 @@ bool FAvidScriptReflectionGenerator::GenerateCSharpStubsForClasses(
 				else if (K == TEXT("vec3")) Src += FString::Printf(TEXT("            AvidScript.UeScratch.WriteVector(__off, %s); __off += 24;\n"), *P.Key);
 				else if (K == TEXT("rot3")) Src += FString::Printf(TEXT("            AvidScript.UeScratch.WriteRotator(__off, %s); __off += 24;\n"), *P.Key);
 				else if (K == TEXT("hit")) Src += FString::Printf(TEXT("            __off += AvidScript.UeReflect.WriteHitResult(__off, %s);\n"), *P.Key);
-				else if (K == TEXT("obj")) Src += FString::Printf(TEXT("            AvidScript.UeScratch.WriteI64(__off, %s); __off += 8;\n"), *P.Key);
+				else if (K == TEXT("obj")) Src += FString::Printf(TEXT("            AvidScript.UeScratch.WriteI64(__off, %s != null ? %s.NativeHandle : 0L); __off += 8;\n"), *P.Key, *P.Key);
 			}
 
 			Src += FString::Printf(
@@ -408,7 +418,7 @@ bool FAvidScriptReflectionGenerator::GenerateCSharpStubsForClasses(
 				else if (K == TEXT("vec3")) Src += TEXT("            return AvidScript.UeScratch.ReadVector(AvidScript.UeReflect.OutOffset);\n");
 				else if (K == TEXT("rot3")) Src += TEXT("            return AvidScript.UeScratch.ReadRotator(AvidScript.UeReflect.OutOffset);\n");
 				else if (K == TEXT("hit")) Src += TEXT("            return AvidScript.UeReflect.ReadHitResult(AvidScript.UeReflect.OutOffset);\n");
-				else if (K == TEXT("obj")) Src += TEXT("            return AvidScript.UeScratch.ReadI64(AvidScript.UeReflect.OutOffset);\n");
+				else if (K == TEXT("obj")) Src += FString::Printf(TEXT("            long __objH = AvidScript.UeScratch.ReadI64(AvidScript.UeReflect.OutOffset); return __objH == 0L ? null : new %s(__objH);\n"), *RetMap.CSharpType);
 			}
 
 			Src += TEXT("        }\n");

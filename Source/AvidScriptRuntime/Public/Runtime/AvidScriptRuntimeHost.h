@@ -5,6 +5,7 @@
 #include "AvidScriptWasmComponent.h"
 #include "Debugging/AvidScriptDebugController.h"
 #include "DynamicTypes/AvidScriptDynamicClass.h"
+#include "Events/AvidScriptDelegateBridge.h"
 #include "Reflection/AvidScriptReflectionBridge.h"
 #include "Safety/AvidScriptObjectRegistry.h"
 #include "Templates/SharedPointer.h"
@@ -104,6 +105,7 @@ public:
 	void DispatchActorTick(AActor* Actor, float DeltaSeconds);
 	void DispatchActorEndPlay(AActor* Actor);
 	void DispatchActorEndPlayByHandle(const FString& ModuleId, const FString& ClassName, bool bHasEndPlay, uint64 PackedHandle);
+	void DispatchScriptEvent(const FString& ModuleId, int32 EventId, uint64 TargetPackedHandle, uint64 PayloadPackedHandle);
 	void UnbindActor(AActor* Actor);
 	bool ExecuteEphemeralProbe(
 		TConstArrayView<uint8> WasmBytes,
@@ -118,12 +120,13 @@ public:
 	FAvidScriptObjectRegistry& GetObjectRegistry() { return ObjectRegistry; }
 	const FAvidScriptObjectRegistry& GetObjectRegistry() const { return ObjectRegistry; }
 	FAvidScriptReflectionBridge& GetReflectionBridge() { return ReflectionBridge; }
+	FAvidScriptDelegateBridge& GetDelegateBridge() { return DelegateBridge; }
 	FAvidScriptDebugController& GetDebugController() { return DebugController; }
 	FString GetLastRuntimeError() const { return LastRuntimeError; }
 	void GetLoadedModuleSummaries(TArray<TPair<FString, TArray<FName>>>& OutModules) const;
 
 private:
-	void BuildHostImports(TArray<struct FAvidScriptWasmHostImport>& OutImports);
+	void BuildHostImports(TArray<struct FAvidScriptWasmHostImport>& OutImports, const FString& OwningModuleId = FString());
 	UObject* ResolveHandleChecked(int64 PackedHandle, FString& OutTrapMessage) const;
 	FProperty* ResolveScriptPropertyChecked(int64 PackedHandle, int32 PropIndex, UObject*& OutObject, FString& OutTrapMessage) const;
 	void BindDynamicClassFunctions(
@@ -136,6 +139,7 @@ private:
 	TMap<EAvidScriptAotTarget, TSharedPtr<FAvidScriptWasmEngine>> AotDeserializeEngines;
 	FAvidScriptObjectRegistry ObjectRegistry;
 	FAvidScriptReflectionBridge ReflectionBridge;
+	FAvidScriptDelegateBridge DelegateBridge;
 	FAvidScriptDebugController DebugController;
 	TMap<FString, TSharedPtr<FLoadedModule>> LoadedModules;
 	TMap<FString, TSharedPtr<FLoadedWitComponent>> LoadedWitComponents;

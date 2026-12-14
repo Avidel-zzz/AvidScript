@@ -408,6 +408,7 @@ public sealed class WasmModulePlan
         };
         StaticFields[key] = info;
         if (fType.Kind == CilTypeKind.Struct) EnsureStructType(fType);
+        else if (fType.Kind == CilTypeKind.Array) EnsureArrayType(fType.ElementType!);
         return info;
     }
 
