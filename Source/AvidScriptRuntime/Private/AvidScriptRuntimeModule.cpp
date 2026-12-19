@@ -27,7 +27,11 @@ void FAvidScriptRuntimeModule::StartupModule()
 		}
 		else if (LoadedCount > 0)
 		{
-			UE_LOG(LogAvidScriptRuntimeModule, Log, TEXT("AvidScript Shipping AOT auto-loaded %d module(s)."), LoadedCount);
+			UE_LOG(LogAvidScriptRuntimeModule, Log, TEXT("AvidScript Shipping AOT auto-loaded %d module(s) from '%s'."), LoadedCount, *PackagedDir);
+		}
+		else
+		{
+			UE_LOG(LogAvidScriptRuntimeModule, Warning, TEXT("AvidScript Shipping AOT found 0 packaged modules under '%s'."), *PackagedDir);
 		}
 	});
 #endif

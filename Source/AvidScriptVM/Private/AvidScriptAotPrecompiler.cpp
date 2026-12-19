@@ -19,7 +19,9 @@ namespace AvidScriptAotPrivate
 
 		wasmtime_config_strategy_set(Cfg, WASMTIME_STRATEGY_CRANELIFT);
 		wasmtime_config_cranelift_opt_level_set(Cfg, WASMTIME_OPT_LEVEL_SPEED);
+#if defined(AVIDSCRIPT_WITH_WASMTIME_PERFORMANCE_TOOLCHAIN) && AVIDSCRIPT_WITH_WASMTIME_PERFORMANCE_TOOLCHAIN
 		avidscript_wasmtime_config_compiler_inlining_set(Cfg, AVIDSCRIPT_WASMTIME_INLINING_ALL);
+#endif
 		wasmtime_config_wasm_function_references_set(Cfg, true);
 		wasmtime_config_wasm_gc_set(Cfg, true);
 		wasmtime_config_wasm_exceptions_set(Cfg, true);
@@ -109,6 +111,7 @@ bool FAvidScriptAotPrecompiler::Precompile(
 		return false;
 	}
 
+#if defined(AVIDSCRIPT_WITH_WASMTIME_PERFORMANCE_TOOLCHAIN) && AVIDSCRIPT_WITH_WASMTIME_PERFORMANCE_TOOLCHAIN
 	wasm_byte_vec_t Precompiled{};
 	wasmtime_error_t* PrecompileErr = avidscript_wasmtime_engine_precompile_module(
 		Engine,
@@ -129,6 +132,11 @@ bool FAvidScriptAotPrecompiler::Precompile(
 		FMemory::Memcpy(OutArtifact.PrecompiledBytes.GetData(), Precompiled.data, Precompiled.size);
 	}
 	wasm_byte_vec_delete(&Precompiled);
+#else
+	wasm_engine_delete(Engine);
+	OutError = TEXT("Cross-arch AOT precompilation requires the AvidScript Wasmtime performance toolchain.");
+	return false;
+#endif
 
 	OutArtifact.ArtifactSha256 = FAvidScriptHash::Sha256Hex(OutArtifact.PrecompiledBytes);
 	OutArtifact.PrecompileMs = (FPlatformTime::Seconds() - T0) * 1000.0;

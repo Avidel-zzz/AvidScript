@@ -139,11 +139,9 @@ New-Item -ItemType Directory -Force -Path $IncludeDir, $LibDir | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "cmake install-headers failed (exit $LASTEXITCODE)" }
 
 Copy-Item -LiteralPath $OutLib -Destination (Join-Path $LibDir 'libwasmtime.a') -Force
-Copy-Item -LiteralPath $OutSo -Destination (Join-Path $LibDir 'libwasmtime.so') -Force
 Copy-Item -LiteralPath (Join-Path $SourceRoot 'LICENSE') -Destination (Join-Path $InstallRoot 'LICENSE') -Force
 
 $ShaA = (Get-FileHash -LiteralPath (Join-Path $LibDir 'libwasmtime.a') -Algorithm SHA256).Hash.ToLowerInvariant()
-$ShaSo = (Get-FileHash -LiteralPath (Join-Path $LibDir 'libwasmtime.so') -Algorithm SHA256).Hash.ToLowerInvariant()
 [ordered]@{
     schema_version = 1
     toolchain_id = 'avidscript-wasmtime-v45.0.0-patchset.3-android-arm64'
@@ -154,7 +152,6 @@ $ShaSo = (Get-FileHash -LiteralPath (Join-Path $LibDir 'libwasmtime.so') -Algori
     android_api_level = $AndroidApiLevel
     features = @('cranelift', 'parallel-compilation', 'gc', 'gc-drc', 'disable-logging')
     static_library_sha256 = $ShaA
-    shared_library_sha256 = $ShaSo
 } | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $InstallRoot '.avidscript-wasmtime-performance-managed.json') -Encoding UTF8
 
 Write-Host "Installed Android ARM64 Wasmtime v45.0.0-avidscript.3: libwasmtime.a ($((Get-Item $OutLib).Length)B, sha256=$ShaA)"

@@ -13,6 +13,18 @@
 #define AVIDSCRIPT_WASMTIME_DLL_SHA256 "unavailable"
 #endif
 
+#if PLATFORM_ANDROID && AVIDSCRIPT_WITH_WASMTIME
+// UE Android bundles nongnu libunwind which shadows NDK LLVM libunwind and omits
+// __register_frame/__deregister_frame. Wasmtime only uses these for optional native
+// DWARF backtrace registration (Wasm traps and Wasm 3.0 exceptions use Wasmtime's
+// internal tables), matching Wasmtime's own fallback in unix/unwind.rs.
+extern "C"
+{
+	__attribute__((weak)) void __register_frame(const void*) {}
+	__attribute__((weak)) void __deregister_frame(const void*) {}
+}
+#endif
+
 namespace AvidScriptWasmEnginePrivate
 {
 bool ReadLeb128U32(TConstArrayView<uint8> Bytes, int32& InOutOffset, uint32& OutValue)
@@ -34,8 +46,10 @@ bool ReadLeb128U32(TConstArrayView<uint8> Bytes, int32& InOutOffset, uint32& Out
 }
 
 #if AVIDSCRIPT_WITH_WASMTIME
+#if PLATFORM_WINDOWS
 FCriticalSection GWasmtimeDllLock;
 void* GWasmtimeDllHandle = nullptr;
+#endif
 
 bool EnsureWasmtimeRuntimeLoaded(FString& OutError)
 {
@@ -409,10 +423,12 @@ TSharedPtr<FAvidScriptWasmEngine> FAvidScriptWasmEngine::Create(
 	wasmtime_config_cranelift_opt_level_set(
 		WasmConfig,
 		Config.bOptimizeForSpeed ? WASMTIME_OPT_LEVEL_SPEED : WASMTIME_OPT_LEVEL_NONE);
+#if defined(AVIDSCRIPT_WITH_WASMTIME_PERFORMANCE_TOOLCHAIN) && AVIDSCRIPT_WITH_WASMTIME_PERFORMANCE_TOOLCHAIN
 	if (Config.bEnableCompilerInlining)
 	{
 		avidscript_wasmtime_config_compiler_inlining_set(WasmConfig, AVIDSCRIPT_WASMTIME_INLINING_ALL);
 	}
+#endif
 	wasmtime_config_wasm_function_references_set(WasmConfig, Config.bEnableGc);
 	wasmtime_config_wasm_gc_set(WasmConfig, Config.bEnableGc);
 	wasmtime_config_wasm_exceptions_set(WasmConfig, Config.bEnableExceptions);

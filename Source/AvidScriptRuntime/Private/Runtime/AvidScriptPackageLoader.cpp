@@ -30,14 +30,45 @@ bool FAvidScriptPackageLoader::LoadPackagedModulesFromDirectory(
 	OutLoadedCount = 0;
 	OutError.Reset();
 
-	if (!FPaths::DirectoryExists(PackagedRootDir))
+	TArray<FString> ManifestPaths;
+	if (FPaths::DirectoryExists(PackagedRootDir))
 	{
-		return true; // Nothing packaged yet -> clean no-op
+		IFileManager::Get().FindFilesRecursive(ManifestPaths, *PackagedRootDir, TEXT("manifest.json"), true, false);
+		ManifestPaths.Sort();
 	}
 
-	TArray<FString> ManifestPaths;
-	IFileManager::Get().FindFilesRecursive(ManifestPaths, *PackagedRootDir, TEXT("manifest.json"), true, false);
-	ManifestPaths.Sort();
+	// Android Pak / UFS virtual directories may not enumerate via DirectoryExists / FindFilesRecursive.
+	// Probe canonical packaged manifest paths directly via FileExists / LoadFileToString.
+	if (ManifestPaths.Num() == 0)
+	{
+		const FString FallbackCandidates[] = {
+			FPaths::Combine(PackagedRootDir, TEXT("ProjectWorkspace"), TEXT("manifest.json")),
+			FPaths::Combine(PackagedRootDir, TEXT("manifest.json"))
+		};
+		for (const FString& Candidate : FallbackCandidates)
+		{
+			if (FPaths::FileExists(Candidate))
+			{
+				UE_LOG(
+					LogAvidScriptPackageLoader,
+					Log,
+					TEXT("Discovered packaged AvidScript manifest via direct UFS/Pak probe: '%s'"),
+					*Candidate);
+				ManifestPaths.Add(Candidate);
+				break;
+			}
+		}
+	}
+
+	if (ManifestPaths.Num() == 0)
+	{
+		UE_LOG(
+			LogAvidScriptPackageLoader,
+			Log,
+			TEXT("No packaged AvidScript manifests found under '%s'."),
+			*PackagedRootDir);
+		return true; // Nothing packaged yet -> clean no-op
+	}
 
 	const FString CpuProfile = FAvidScriptAotPrecompiler::GetCpuProfile(HostTarget);
 	FAvidScriptRuntimeHost& Host = FAvidScriptRuntimeHost::Get();
