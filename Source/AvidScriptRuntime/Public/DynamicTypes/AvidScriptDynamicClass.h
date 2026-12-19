@@ -13,6 +13,7 @@ struct FAvidScriptDynamicPropertySpec
 	bool bBlueprintReadWrite = false;
 	bool bBlueprintReadOnly = false;
 	FString Category = TEXT("AvidScript");
+	bool bReplicated = false;
 	FString ReplicatedUsing;
 };
 
@@ -71,6 +72,8 @@ struct FAvidScriptFastPropSlot
 {
 	int32 Offset = INDEX_NONE;
 	EAvidScriptFastPropKind Kind = EAvidScriptFastPropKind::Other;
+	uint8 bReplicated = 0;
+	uint16 RepIndex = MAX_uint16;
 };
 
 /**
@@ -90,9 +93,12 @@ public:
 	bool bHasScriptBeginPlay = false;
 	bool bHasScriptTick = false;
 	bool bHasScriptEndPlay = false;
+	bool bHasReplicatedMembers = false;
 	TArray<FProperty*> OrderedScriptProperties;
 	TArray<FAvidScriptFastPropSlot> FastScriptPropertySlots;
 	TMap<FName, FAvidScriptDynamicFunctionHandler> FunctionHandlers;
+
+	virtual void GetLifetimeBlueprintReplicationList(TArray<class FLifetimeProperty>& OutLifetimeProps) const override;
 
 	FProperty* GetScriptPropertyByIndex(int32 PropIndex) const
 	{

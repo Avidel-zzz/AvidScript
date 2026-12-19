@@ -4,10 +4,13 @@
 #include "Dom/JsonObject.h"
 #include "Dom/JsonValue.h"
 #include "GameFramework/Actor.h"
+#include "Networking/AvidScriptReplication.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "UObject/Package.h"
 #include "UObject/UnrealType.h"
+
+DEFINE_LOG_CATEGORY_STATIC(LogAvidScriptDynamicClass, Log, All);
 
 namespace AvidScriptDynamicTypesInternal
 {
@@ -83,6 +86,7 @@ FString FAvidScriptDynamicClassSpec::ComputeStructuralSignature() const
 		Sig += Prop.bEditAnywhere ? TEXT(":e1") : TEXT(":e0");
 		Sig += Prop.bBlueprintReadWrite ? TEXT(":rw1") : TEXT(":rw0");
 		Sig += Prop.bBlueprintReadOnly ? TEXT(":ro1") : TEXT(":ro0");
+		Sig += (Prop.bReplicated || !Prop.ReplicatedUsing.IsEmpty()) ? TEXT(":rep1") : TEXT(":rep0");
 		Sig += TEXT(":");
 		Sig += Prop.ReplicatedUsing;
 	}
@@ -109,6 +113,11 @@ FString FAvidScriptDynamicClassSpec::ComputeStructuralSignature() const
 		if (Func.bBlueprintPure) Sig += TEXT(":pure");
 	}
 	return Sig;
+}
+
+void UAvidScriptDynamicClass::GetLifetimeBlueprintReplicationList(TArray<FLifetimeProperty>& OutLifetimeProps) const
+{
+	FAvidScriptReplication::PopulateLifetimeReplicationList(this, OutLifetimeProps);
 }
 
 void UAvidScriptDynamicClass::RegisterFunctionHandler(FName FunctionName, FAvidScriptDynamicFunctionHandler Handler)
@@ -140,6 +149,19 @@ DEFINE_FUNCTION(UAvidScriptDynamicClass::execAvidScriptDynamicFunction)
 		: Cast<UFunction>(Stack.Node);
 	if (InvokedFunc != nullptr && Context != nullptr)
 	{
+		// Fail-closed RPC authority enforcement for direct ProcessEvent / network calls (Stack.Code == nullptr).
+		// Bytecode calls (Stack.Code != nullptr) step parameters first inside the handler and enforce authority right after P_FINISH.
+		if (Stack.Code == nullptr && InvokedFunc->HasAnyFunctionFlags(FUNC_Net))
+		{
+			FString RejectReason;
+			if (!FAvidScriptReplication::ValidateRpcAuthority(Context, InvokedFunc, RejectReason))
+			{
+				UE_LOG(LogAvidScriptDynamicClass, Warning, TEXT("%s"), *RejectReason);
+				P_FINISH;
+				return;
+			}
+		}
+
 		if (const UAvidScriptDynamicClass* DynClass = Cast<UAvidScriptDynamicClass>(Context->GetClass()))
 		{
 			if (const FAvidScriptDynamicFunctionHandler* Handler = DynClass->FindFunctionHandler(InvokedFunc->GetFName()))
@@ -235,7 +257,12 @@ bool FAvidScriptDynamicTypeRegistry::ParseMetadataJson(
 				AvidScriptDynamicTypesInternal::ReadOptionalBoolField(PropObj, TEXT("blueprint_read_write"), PropSpec.bBlueprintReadWrite);
 				AvidScriptDynamicTypesInternal::ReadOptionalBoolField(PropObj, TEXT("blueprint_read_only"), PropSpec.bBlueprintReadOnly);
 				AvidScriptDynamicTypesInternal::ReadOptionalStringField(PropObj, TEXT("category"), PropSpec.Category);
+				AvidScriptDynamicTypesInternal::ReadOptionalBoolField(PropObj, TEXT("replicated"), PropSpec.bReplicated);
 				AvidScriptDynamicTypesInternal::ReadOptionalStringField(PropObj, TEXT("replicated_using"), PropSpec.ReplicatedUsing);
+				if (!PropSpec.ReplicatedUsing.IsEmpty())
+				{
+					PropSpec.bReplicated = true;
+				}
 				Spec.Properties.Add(MoveTemp(PropSpec));
 			}
 		}
@@ -442,6 +469,7 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 #endif
 
 	// Add UPROPERTYs in reverse so ChildProperties linked list preserves declaration order
+	int32 ReplicatedPropCount = 0;
 	NewClass->OrderedScriptProperties.SetNumZeroed(Spec.Properties.Num());
 	for (int32 i = Spec.Properties.Num() - 1; i >= 0; --i)
 	{
@@ -457,10 +485,18 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 		if (PropSpec.bEditAnywhere) Flags |= CPF_Edit;
 		if (PropSpec.bBlueprintReadWrite) Flags |= CPF_BlueprintVisible;
 		if (PropSpec.bBlueprintReadOnly) Flags |= (CPF_BlueprintVisible | CPF_BlueprintReadOnly);
-		if (!PropSpec.ReplicatedUsing.IsEmpty())
+		const bool bHasRepNotify = !PropSpec.ReplicatedUsing.IsEmpty();
+		const bool bIsReplicated = PropSpec.bReplicated || bHasRepNotify;
+		if (bIsReplicated)
 		{
-			Flags |= (CPF_Net | CPF_RepNotify);
-			NewProp->RepNotifyFunc = FName(*PropSpec.ReplicatedUsing);
+			Flags |= CPF_Net;
+			++ReplicatedPropCount;
+			if (bHasRepNotify)
+			{
+				Flags |= CPF_RepNotify;
+				NewProp->RepNotifyFunc = FName(*PropSpec.ReplicatedUsing);
+			}
+			NewProp->SetBlueprintReplicationCondition(COND_None);
 		}
 		NewProp->SetPropertyFlags(Flags);
 #if WITH_EDITORONLY_DATA
@@ -473,6 +509,7 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 	}
 
 	// Add dynamic UFUNCTIONs (outered to NewClass and rooted via NewClass)
+	bool bHasAnyNetRpc = false;
 	for (const FAvidScriptDynamicFunctionSpec& FuncSpec : Spec.Functions)
 	{
 		UFunction* NewFunc = NewObject<UFunction>(NewClass, FuncSpec.Name, RF_Public | RF_Transient);
@@ -480,10 +517,12 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 		if (FuncSpec.bBlueprintCallable) FuncFlags |= FUNC_BlueprintCallable;
 		if (FuncSpec.bBlueprintPure) FuncFlags |= (FUNC_BlueprintCallable | FUNC_BlueprintPure);
 		if (FuncSpec.bBlueprintNativeEvent) FuncFlags |= (FUNC_Event | FUNC_BlueprintEvent);
+		const bool bIsNetRpc = FuncSpec.bServerRpc || FuncSpec.bClientRpc || FuncSpec.bMulticastRpc;
 		if (FuncSpec.bServerRpc) FuncFlags |= (FUNC_Net | FUNC_NetServer);
 		if (FuncSpec.bClientRpc) FuncFlags |= (FUNC_Net | FUNC_NetClient);
 		if (FuncSpec.bMulticastRpc) FuncFlags |= (FUNC_Net | FUNC_NetMulticast);
-		if (FuncSpec.bReliable) FuncFlags |= FUNC_NetReliable;
+		if (bIsNetRpc && FuncSpec.bReliable) FuncFlags |= FUNC_NetReliable;
+		bHasAnyNetRpc |= bIsNetRpc;
 		NewFunc->FunctionFlags = FuncFlags;
 
 		// Return property added first (reverse linked list -> ends up last in param list)
@@ -525,7 +564,17 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 	NewClass->Bind();
 	NewClass->StaticLink(true);
 
-	// Precompute O(1) direct member offsets & scalar kinds for sub-100ns direct property FFI
+	NewClass->AssembleReferenceTokenStream(true);
+	UObject* ClassDefaultObject = NewClass->GetDefaultObject(); // Synthesize CDO first!
+	FAvidScriptReplication::ConfigureClassReplicationDefaults(
+		NewClass,
+		ClassDefaultObject,
+		ReplicatedPropCount,
+		bHasAnyNetRpc);
+	NewClass->UpdateCustomPropertyListForPostConstruction();
+	NewClass->SetUpRuntimeReplicationData();
+
+	// Precompute O(1) direct member offsets, scalar kinds, and PushModel RepIndex AFTER SetUpRuntimeReplicationData()!
 	NewClass->FastScriptPropertySlots.SetNum(NewClass->OrderedScriptProperties.Num());
 	for (int32 i = 0; i < NewClass->OrderedScriptProperties.Num(); ++i)
 	{
@@ -533,6 +582,11 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 		FAvidScriptFastPropSlot& Slot = NewClass->FastScriptPropertySlots[i];
 		if (P == nullptr) continue;
 		Slot.Offset = P->GetOffset_ForInternal();
+		if ((P->PropertyFlags & CPF_Net) != 0 && NewClass->ClassReps.IsValidIndex(P->RepIndex))
+		{
+			Slot.bReplicated = 1;
+			Slot.RepIndex = P->RepIndex;
+		}
 		if (CastField<FIntProperty>(P) != nullptr)        Slot.Kind = EAvidScriptFastPropKind::Int32;
 		else if (CastField<FInt64Property>(P) != nullptr) Slot.Kind = EAvidScriptFastPropKind::Int64;
 		else if (CastField<FFloatProperty>(P) != nullptr) Slot.Kind = EAvidScriptFastPropKind::Float;
@@ -543,10 +597,6 @@ UAvidScriptDynamicClass* FAvidScriptDynamicTypeRegistry::BuildClassObject(
 		}
 	}
 
-	NewClass->AssembleReferenceTokenStream(true);
-	NewClass->GetDefaultObject(); // Synthesize CDO first!
-	NewClass->UpdateCustomPropertyListForPostConstruction();
-	NewClass->SetUpRuntimeReplicationData();
 	NewClass->AddToRoot();
 	return NewClass;
 }

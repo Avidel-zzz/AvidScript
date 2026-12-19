@@ -5,12 +5,20 @@
 #include "CollisionQueryParams.h"
 #include "CollisionShape.h"
 #include "Components/ActorComponent.h"
+#include "Components/MeshComponent.h"
 #include "Components/SceneComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "DrawDebugHelpers.h"
 #include "Engine/HitResult.h"
 #include "Engine/OverlapResult.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "GameFramework/Actor.h"
 #include "HAL/PlatformTime.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialInterface.h"
+#include "Networking/AvidScriptReplication.h"
 #include "UObject/UnrealType.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogAvidScript2Runtime, Log, All);
@@ -237,7 +245,20 @@ void FAvidScriptRuntimeHost::BuildRawFastHostImports(TArray<FAvidScriptWasmRawHo
 			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
 			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
 			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Int32)) return "Expected int32 script property.";
-			*reinterpret_cast<int32*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = A[2].I32;
+			int32* Dst = reinterpret_cast<int32*>(reinterpret_cast<uint8*>(Obj) + S->Offset);
+			const int32 NewVal = A[2].I32;
+			if (UNLIKELY(S->bReplicated))
+			{
+				if (*Dst != NewVal)
+				{
+					*Dst = NewVal;
+					FAvidScriptReplication::MarkPropertyDirtyByRepIndex(Obj, S->RepIndex);
+				}
+			}
+			else
+			{
+				*Dst = NewVal;
+			}
 			return nullptr;
 		});
 
@@ -263,7 +284,20 @@ void FAvidScriptRuntimeHost::BuildRawFastHostImports(TArray<FAvidScriptWasmRawHo
 			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
 			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
 			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Int64)) return "Expected int64 script property.";
-			*reinterpret_cast<int64*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = A[2].I64;
+			int64* Dst = reinterpret_cast<int64*>(reinterpret_cast<uint8*>(Obj) + S->Offset);
+			const int64 NewVal = A[2].I64;
+			if (UNLIKELY(S->bReplicated))
+			{
+				if (*Dst != NewVal)
+				{
+					*Dst = NewVal;
+					FAvidScriptReplication::MarkPropertyDirtyByRepIndex(Obj, S->RepIndex);
+				}
+			}
+			else
+			{
+				*Dst = NewVal;
+			}
 			return nullptr;
 		});
 
@@ -289,7 +323,20 @@ void FAvidScriptRuntimeHost::BuildRawFastHostImports(TArray<FAvidScriptWasmRawHo
 			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
 			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
 			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Float)) return "Expected float script property.";
-			*reinterpret_cast<float*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = A[2].F32;
+			float* Dst = reinterpret_cast<float*>(reinterpret_cast<uint8*>(Obj) + S->Offset);
+			const float NewVal = A[2].F32;
+			if (UNLIKELY(S->bReplicated))
+			{
+				if (FMemory::Memcmp(Dst, &NewVal, sizeof(float)) != 0)
+				{
+					*Dst = NewVal;
+					FAvidScriptReplication::MarkPropertyDirtyByRepIndex(Obj, S->RepIndex);
+				}
+			}
+			else
+			{
+				*Dst = NewVal;
+			}
 			return nullptr;
 		});
 
@@ -315,7 +362,20 @@ void FAvidScriptRuntimeHost::BuildRawFastHostImports(TArray<FAvidScriptWasmRawHo
 			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
 			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
 			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Double)) return "Expected double script property.";
-			*reinterpret_cast<double*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = A[2].F64;
+			double* Dst = reinterpret_cast<double*>(reinterpret_cast<uint8*>(Obj) + S->Offset);
+			const double NewVal = A[2].F64;
+			if (UNLIKELY(S->bReplicated))
+			{
+				if (FMemory::Memcmp(Dst, &NewVal, sizeof(double)) != 0)
+				{
+					*Dst = NewVal;
+					FAvidScriptReplication::MarkPropertyDirtyByRepIndex(Obj, S->RepIndex);
+				}
+			}
+			else
+			{
+				*Dst = NewVal;
+			}
 			return nullptr;
 		});
 
@@ -341,7 +401,20 @@ void FAvidScriptRuntimeHost::BuildRawFastHostImports(TArray<FAvidScriptWasmRawHo
 			const UAvidScriptDynamicClass* DC = Cast<UAvidScriptDynamicClass>(Obj->GetClass());
 			const FAvidScriptFastPropSlot* S = DC ? DC->GetFastScriptPropertySlot(A[1].I32) : nullptr;
 			if (UNLIKELY(S == nullptr || S->Kind != EAvidScriptFastPropKind::Bool)) return "Expected bool script property.";
-			*reinterpret_cast<bool*>(reinterpret_cast<uint8*>(Obj) + S->Offset) = (A[2].I32 != 0);
+			bool* Dst = reinterpret_cast<bool*>(reinterpret_cast<uint8*>(Obj) + S->Offset);
+			const bool NewVal = (A[2].I32 != 0);
+			if (UNLIKELY(S->bReplicated))
+			{
+				if (*Dst != NewVal)
+				{
+					*Dst = NewVal;
+					FAvidScriptReplication::MarkPropertyDirtyByRepIndex(Obj, S->RepIndex);
+				}
+			}
+			else
+			{
+				*Dst = NewVal;
+			}
 			return nullptr;
 		});
 
@@ -468,7 +541,19 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			{
 				return false;
 			}
-			StrProp->SetPropertyValue_InContainer(Obj, Val);
+			if ((StrProp->PropertyFlags & CPF_Net) != 0)
+			{
+				const FString OldVal = StrProp->GetPropertyValue_InContainer(Obj);
+				if (!OldVal.Equals(Val, ESearchCase::CaseSensitive))
+				{
+					StrProp->SetPropertyValue_InContainer(Obj, Val);
+					FAvidScriptReplication::MarkPropertyDirty(Obj, StrProp);
+				}
+			}
+			else
+			{
+				StrProp->SetPropertyValue_InContainer(Obj, Val);
+			}
 			return true;
 		});
 
@@ -515,9 +600,19 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			}
 			const double* Src = reinterpret_cast<const double*>(Mem.GetData() + Args[2].As.I32);
 			FVector* Vec = StructProp->ContainerPtrToValuePtr<FVector>(Obj);
-			Vec->X = Src[0];
-			Vec->Y = Src[1];
-			Vec->Z = Src[2];
+			const FVector NewVec(Src[0], Src[1], Src[2]);
+			if ((StructProp->PropertyFlags & CPF_Net) != 0)
+			{
+				if (*Vec != NewVec)
+				{
+					*Vec = NewVec;
+					FAvidScriptReplication::MarkPropertyDirty(Obj, StructProp);
+				}
+			}
+			else
+			{
+				*Vec = NewVec;
+			}
 			return true;
 		});
 
@@ -564,9 +659,19 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			}
 			const double* Src = reinterpret_cast<const double*>(Mem.GetData() + Args[2].As.I32);
 			FRotator* Rot = StructProp->ContainerPtrToValuePtr<FRotator>(Obj);
-			Rot->Pitch = Src[0];
-			Rot->Yaw = Src[1];
-			Rot->Roll = Src[2];
+			const FRotator NewRot(Src[0], Src[1], Src[2]);
+			if ((StructProp->PropertyFlags & CPF_Net) != 0)
+			{
+				if (*Rot != NewRot)
+				{
+					*Rot = NewRot;
+					FAvidScriptReplication::MarkPropertyDirty(Obj, StructProp);
+				}
+			}
+			else
+			{
+				*Rot = NewRot;
+			}
 			return true;
 		});
 
@@ -969,6 +1074,225 @@ void FAvidScriptRuntimeHost::BuildHostImports(TArray<FAvidScriptWasmHostImport>&
 			return true;
 		});
 
+	// --- Networking Authority, Visual StaticMesh Attachment, Debug Drawing, and World Queries ---
+	AddImport(TEXT("world_net_mode"), { K::I64 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UWorld* World = Cast<UWorld>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (World == nullptr) { if (Trap.IsEmpty()) Trap = TEXT("world_net_mode: handle does not resolve to a UWorld."); return false; }
+			Res[0] = FAvidScriptWasmValue::MakeI32(static_cast<int32>(World->GetNetMode()));
+			return true;
+		});
+
+	AddImport(TEXT("world_get_time_seconds"), { K::I64 }, { K::F64 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UWorld* World = Cast<UWorld>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (World == nullptr) { if (Trap.IsEmpty()) Trap = TEXT("world_get_time_seconds: handle does not resolve to a UWorld."); return false; }
+			Res[0] = FAvidScriptWasmValue::MakeF64(static_cast<double>(World->GetTimeSeconds()));
+			return true;
+		});
+
+	AddImport(TEXT("actor_has_authority"), { K::I64 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			AActor* Actor = Cast<AActor>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (Actor == nullptr) { if (Trap.IsEmpty()) Trap = TEXT("actor_has_authority: handle does not resolve to an AActor."); return false; }
+			Res[0] = FAvidScriptWasmValue::MakeI32(Actor->HasAuthority() ? 1 : 0);
+			return true;
+		});
+
+	AddImport(TEXT("actor_set_replicates"), { K::I64, K::I32, K::I32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			AActor* Actor = Cast<AActor>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (Actor == nullptr) { if (Trap.IsEmpty()) Trap = TEXT("actor_set_replicates: handle does not resolve to an AActor."); return false; }
+			Actor->SetReplicates(Args[1].As.I32 != 0);
+			Actor->SetReplicateMovement(Args[2].As.I32 != 0);
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
+
+	AddImport(TEXT("actor_attach_static_mesh"), { K::I64, K::I32, K::I32, K::I32, K::I32, K::I32 }, { K::I64 },
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			AActor* Actor = Cast<AActor>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (Actor == nullptr) { if (Trap.IsEmpty()) Trap = TEXT("actor_attach_static_mesh: handle does not resolve to an AActor."); return false; }
+			TArrayView<uint8> Mem;
+			FString MeshPath, MatPath;
+			const int32 ParamsOff = Args[5].As.I32;
+			if (!Ctx.GetLinearMemory(Mem)
+				|| !AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, Args[1].As.I32, Args[2].As.I32, MeshPath, Trap)
+				|| !AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, Args[3].As.I32, Args[4].As.I32, MatPath, Trap)
+				|| !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, ParamsOff, 56, Trap))
+			{
+				return false;
+			}
+			const double* Vecs = reinterpret_cast<const double*>(Mem.GetData() + ParamsOff);
+			const FVector Scale(Vecs[0], Vecs[1], Vecs[2]);
+			const FVector RelOffset(Vecs[3], Vecs[4], Vecs[5]);
+			const int32 Flags = *reinterpret_cast<const int32*>(Mem.GetData() + ParamsOff + 48);
+			const bool bEnableCollision = (Flags & 1) != 0;
+			const bool bSetAsRoot = (Flags & 2) != 0;
+
+			UStaticMesh* Mesh = MeshPath.IsEmpty() ? nullptr : LoadObject<UStaticMesh>(nullptr, *MeshPath);
+			if (Mesh == nullptr)
+			{
+				Mesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
+			}
+			UStaticMeshComponent* MeshComp = NewObject<UStaticMeshComponent>(Actor);
+			if (MeshComp == nullptr) { Res[0] = FAvidScriptWasmValue::MakeI64(0); return true; }
+			MeshComp->SetMobility(EComponentMobility::Movable);
+			if (Mesh != nullptr) MeshComp->SetStaticMesh(Mesh);
+			if (!MatPath.IsEmpty())
+			{
+				if (UMaterialInterface* Mat = LoadObject<UMaterialInterface>(nullptr, *MatPath))
+				{
+					MeshComp->SetMaterial(0, Mat);
+				}
+			}
+			MeshComp->SetRelativeScale3D(Scale);
+			MeshComp->SetRelativeLocation(RelOffset);
+			MeshComp->SetCanEverAffectNavigation(false);
+			if (bEnableCollision)
+			{
+				MeshComp->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+				MeshComp->SetCollisionObjectType(ECC_WorldDynamic);
+				MeshComp->SetCollisionResponseToAllChannels(ECR_Block);
+			}
+			else
+			{
+				MeshComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			}
+
+			if (bSetAsRoot || Actor->GetRootComponent() == nullptr)
+			{
+				const FTransform SavedXf = Actor->GetActorTransform();
+				Actor->SetRootComponent(MeshComp);
+				MeshComp->SetWorldLocationAndRotation(SavedXf.GetLocation(), SavedXf.GetRotation());
+				MeshComp->SetRelativeScale3D(Scale);
+			}
+			else
+			{
+				MeshComp->SetupAttachment(Actor->GetRootComponent());
+			}
+			MeshComp->RegisterComponent();
+
+			FAvidScriptObjectHandleResult HRes;
+			Res[0] = FAvidScriptWasmValue::MakeI64(static_cast<int64>(ObjectRegistry.RegisterObject(MeshComp, HRes, false).ToUInt64()));
+			return true;
+		});
+
+	AddImport(TEXT("actor_set_mesh_color"), { K::I64, K::F32, K::F32, K::F32, K::F32 }, { K::I32 },
+		[this](FAvidScriptWasmCallContext&, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			AActor* Actor = Cast<AActor>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (Actor == nullptr) { if (Trap.IsEmpty()) Trap = TEXT("actor_set_mesh_color: handle does not resolve to an AActor."); return false; }
+			UMeshComponent* MeshComp = Actor->FindComponentByClass<UMeshComponent>();
+			if (MeshComp == nullptr) { Res[0] = FAvidScriptWasmValue::MakeI32(0); return true; }
+			UMaterialInstanceDynamic* Mid = Cast<UMaterialInstanceDynamic>(MeshComp->GetMaterial(0));
+			if (Mid == nullptr)
+			{
+				UMaterialInterface* BaseMat = MeshComp->GetMaterial(0);
+				if (BaseMat == nullptr)
+				{
+					BaseMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/LevelPrototyping/Materials/M_FlatCol.M_FlatCol"));
+				}
+				if (BaseMat != nullptr)
+				{
+					Mid = MeshComp->CreateAndSetMaterialInstanceDynamicFromMaterial(0, BaseMat);
+				}
+			}
+			if (Mid == nullptr) { Res[0] = FAvidScriptWasmValue::MakeI32(0); return true; }
+			const FLinearColor Col(Args[1].As.F32, Args[2].As.F32, Args[3].As.F32, 1.0f);
+			const float Emissive = Args[4].As.F32;
+			Mid->SetVectorParameterValue(TEXT("BaseColor"), Col);
+			Mid->SetVectorParameterValue(TEXT("Color"), Col);
+			Mid->SetVectorParameterValue(TEXT("Tint"), Col);
+			Mid->SetVectorParameterValue(TEXT("Param"), Col);
+			Mid->SetVectorParameterValue(TEXT("EmissiveColor"), Col * FMath::Max(1.0f, Emissive));
+			Mid->SetScalarParameterValue(TEXT("Emissive"), Emissive);
+			Mid->SetScalarParameterValue(TEXT("EmissiveStrength"), Emissive);
+			Res[0] = FAvidScriptWasmValue::MakeI32(1);
+			return true;
+		});
+
+	AddImport(TEXT("world_draw_debug_line"), { K::I64, K::I32, K::F32, K::F32 }, {},
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UWorld* World = Cast<UWorld>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (World == nullptr) return false;
+			TArrayView<uint8> Mem;
+			const int32 Off = Args[1].As.I32;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Off, 64, Trap)) return false;
+			const double* Pts = reinterpret_cast<const double*>(Mem.GetData() + Off);
+			const float* Col = reinterpret_cast<const float*>(Mem.GetData() + Off + 48);
+			const FLinearColor Lc(Col[0], Col[1], Col[2], Col[3]);
+			DrawDebugLine(World, FVector(Pts[0], Pts[1], Pts[2]), FVector(Pts[3], Pts[4], Pts[5]),
+				Lc.ToFColor(true), false, Args[2].As.F32, 0, Args[3].As.F32);
+			return true;
+		});
+
+	AddImport(TEXT("world_draw_debug_sphere"), { K::I64, K::I32, K::F32, K::F32, K::F32 }, {},
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UWorld* World = Cast<UWorld>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (World == nullptr) return false;
+			TArrayView<uint8> Mem;
+			const int32 Off = Args[1].As.I32;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Off, 40, Trap)) return false;
+			const double* C = reinterpret_cast<const double*>(Mem.GetData() + Off);
+			const float* Col = reinterpret_cast<const float*>(Mem.GetData() + Off + 24);
+			const FLinearColor Lc(Col[0], Col[1], Col[2], Col[3]);
+			DrawDebugSphere(World, FVector(C[0], C[1], C[2]), Args[2].As.F32, 16,
+				Lc.ToFColor(true), false, Args[3].As.F32, 0, Args[4].As.F32);
+			return true;
+		});
+
+	AddImport(TEXT("world_draw_debug_cylinder"), { K::I64, K::I32, K::F32, K::F32, K::F32 }, {},
+		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue>, FString& Trap) -> bool
+		{
+			UWorld* World = Cast<UWorld>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (World == nullptr) return false;
+			TArrayView<uint8> Mem;
+			const int32 Off = Args[1].As.I32;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ValidateScratchRange(Mem, Off, 64, Trap)) return false;
+			const double* Pts = reinterpret_cast<const double*>(Mem.GetData() + Off);
+			const float* Col = reinterpret_cast<const float*>(Mem.GetData() + Off + 48);
+			const FLinearColor Lc(Col[0], Col[1], Col[2], Col[3]);
+			DrawDebugCylinder(World, FVector(Pts[0], Pts[1], Pts[2]), FVector(Pts[3], Pts[4], Pts[5]),
+				Args[2].As.F32, 16, Lc.ToFColor(true), false, Args[3].As.F32, 0, Args[4].As.F32);
+			return true;
+		});
+
+	AddImport(TEXT("world_find_actor_by_class"), { K::I64, K::I32, K::I32 }, { K::I64 },
+		[this, ResolveUeClass](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
+		{
+			UWorld* World = Cast<UWorld>(ResolveHandleChecked(Args[0].As.I64, Trap));
+			if (World == nullptr) return false;
+			TArrayView<uint8> Mem;
+			FString ClassName;
+			if (!Ctx.GetLinearMemory(Mem) || !AvidScript2RuntimeHostInternal::ReadUtf16FromScratch(Mem, Args[1].As.I32, Args[2].As.I32, ClassName, Trap)) return false;
+			UClass* TargetClass = ResolveUeClass(ClassName);
+			if (TargetClass == nullptr || !TargetClass->IsChildOf(AActor::StaticClass()))
+			{
+				Res[0] = FAvidScriptWasmValue::MakeI64(0);
+				return true;
+			}
+			for (TActorIterator<AActor> It(World, TargetClass); It; ++It)
+			{
+				AActor* Found = *It;
+				if (IsValid(Found) && !Found->IsActorBeingDestroyed())
+				{
+					FAvidScriptObjectHandleResult HRes;
+					Res[0] = FAvidScriptWasmValue::MakeI64(static_cast<int64>(ObjectRegistry.RegisterObject(Found, HRes, false).ToUInt64()));
+					return true;
+				}
+			}
+			Res[0] = FAvidScriptWasmValue::MakeI64(0);
+			return true;
+		});
+
 	// --- Data-Oriented Batch Actor Transform Channel (1 FFI crossing for up to 4,096 Actors, full {Slot,Generation} safety per handle) ---
 	AddImport(TEXT("batch_read_locations"), { K::I32, K::I32, K::I32 }, { K::I32 },
 		[this](FAvidScriptWasmCallContext& Ctx, TConstArrayView<FAvidScriptWasmValue> Args, TArrayView<FAvidScriptWasmValue> Res, FString& Trap) -> bool
@@ -1365,9 +1689,11 @@ void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
 
 	for (const FAvidScriptDynamicFunctionSpec& FuncSpec : Spec.Functions)
 	{
+		const FName FuncName = FuncSpec.Name;
 		const FString ExportName = FuncSpec.ExportName;
 		const FString ReturnType = AvidScript2RuntimeHostInternal::NormalizeScalarToken(FuncSpec.ReturnType);
 		const bool bIsStatic = FuncSpec.bIsStatic;
+		const bool bIsRpc = FuncSpec.bServerRpc || FuncSpec.bClientRpc || FuncSpec.bMulticastRpc;
 
 		TArray<FString> ParamTypes;
 		ParamTypes.Reserve(FuncSpec.Parameters.Num());
@@ -1378,8 +1704,9 @@ void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
 
 		DynClass->RegisterFunctionHandler(
 			FuncSpec.Name,
-			[this, WeakMod, ExportName, ReturnType, bIsStatic, ParamTypes](UObject* Context, FFrame& Stack, RESULT_DECL)
+			[this, WeakMod, FuncName, ExportName, ReturnType, bIsStatic, bIsRpc, ParamTypes](UObject* Context, FFrame& Stack, RESULT_DECL)
 			{
+				const bool bWasBytecodeCall = (Stack.Code != nullptr);
 				// Step 1: Read all incoming UE parameters from FFrame& Stack before P_FINISH
 				TArray<FAvidScriptWasmValue, TInlineAllocator<8>> WasmArgs;
 				TArray<FString, TInlineAllocator<4>> PendingStringParams;
@@ -1467,6 +1794,21 @@ void FAvidScriptRuntimeHost::BindDynamicClassFunctions(
 				}
 
 				P_FINISH;
+
+				// Enforce fail-closed RPC authority on bytecode calls (direct ProcessEvent calls were already checked in execAvidScriptDynamicFunction).
+				if (bIsRpc && bWasBytecodeCall && Context != nullptr)
+				{
+					if (const UFunction* RpcFunc = Context->GetClass()->FindFunctionByName(FuncName))
+					{
+						FString RejectReason;
+						if (!FAvidScriptReplication::ValidateRpcAuthority(Context, RpcFunc, RejectReason))
+						{
+							LastRuntimeError = RejectReason;
+							UE_LOG(LogAvidScript2Runtime, Warning, TEXT("%s"), *LastRuntimeError);
+							return;
+						}
+					}
+				}
 
 				// Step 2: Resolve live WasmGC module instance
 				TSharedPtr<FLoadedModule> Mod = WeakMod.Pin();

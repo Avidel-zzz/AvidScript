@@ -1324,6 +1324,7 @@ namespace AvidScript
         public bool BlueprintReadWrite { get; set; }
         public bool BlueprintReadOnly { get; set; }
         public string Category { get; set; }
+        public bool Replicated { get; set; }
         public string ReplicatedUsing { get; set; }
     }
 
@@ -1631,6 +1632,16 @@ namespace AvidScript
         [AvidImport("ue", "world_overlap_sphere_actors")] public static extern int WorldOverlapSphereActors(long worldHandle, int centerOff, double radius, int channel, long ignoreActorHandle, int outHandlesOff, int maxCount);
         [AvidImport("ue", "event_bind_multicast")] public static extern int EventBindMulticast(long targetHandle, int propOff, int propLen, int eventId);
         [AvidImport("ue", "event_unbind")] public static extern int EventUnbind(int eventId);
+        [AvidImport("ue", "world_net_mode")] public static extern int WorldNetMode(long worldHandle);
+        [AvidImport("ue", "world_get_time_seconds")] public static extern double WorldGetTimeSeconds(long worldHandle);
+        [AvidImport("ue", "actor_has_authority")] public static extern int ActorHasAuthority(long actorHandle);
+        [AvidImport("ue", "actor_set_replicates")] public static extern int ActorSetReplicates(long actorHandle, int bReplicates, int bReplicateMovement);
+        [AvidImport("ue", "actor_attach_static_mesh")] public static extern long ActorAttachStaticMesh(long actorHandle, int meshOff, int meshLen, int matOff, int matLen, int paramsOff);
+        [AvidImport("ue", "actor_set_mesh_color")] public static extern int ActorSetMeshColor(long actorHandle, float r, float g, float b, float emissive);
+        [AvidImport("ue", "world_draw_debug_line")] public static extern void WorldDrawDebugLine(long worldHandle, int inOff, float duration, float thickness);
+        [AvidImport("ue", "world_draw_debug_sphere")] public static extern void WorldDrawDebugSphere(long worldHandle, int inOff, float radius, float duration, float thickness);
+        [AvidImport("ue", "world_draw_debug_cylinder")] public static extern void WorldDrawDebugCylinder(long worldHandle, int inOff, float radius, float duration, float thickness);
+        [AvidImport("ue", "world_find_actor_by_class")] public static extern long WorldFindActorByClass(long worldHandle, int classOff, int classLen);
         [AvidImport("ue", "batch_read_locations")] public static extern int BatchReadLocations(int handlesOffset, int outVecsOffset, int count);
         [AvidImport("ue", "batch_write_locations")] public static extern int BatchWriteLocations(int handlesOffset, int inVecsOffset, int count);
         [AvidImport("ue", "object_get_name")] public static extern int ObjectGetName(long handle, int outOffset, int maxChars);
@@ -1770,6 +1781,69 @@ namespace AvidScript
             }
             return list;
         }
+
+        public static long FindActorByClass(long worldHandle, string className)
+        {
+            int len = UeScratch.WriteStringUtf16(0, className);
+            return UeHost.WorldFindActorByClass(worldHandle, 0, len);
+        }
+
+        public static double GetTimeSeconds(long worldHandle) => UeHost.WorldGetTimeSeconds(worldHandle);
+    }
+
+    /// <summary>
+    /// Multiplayer authority and replication helpers matching Unreal Engine's ENetMode and AActor authority model.
+    /// </summary>
+    public static class UeNet
+    {
+        public const int NM_Standalone = 0;
+        public const int NM_DedicatedServer = 1;
+        public const int NM_ListenServer = 2;
+        public const int NM_Client = 3;
+
+        public static int GetNetMode(long worldHandle) => UeHost.WorldNetMode(worldHandle);
+        public static bool IsServer(long worldHandle) => UeHost.WorldNetMode(worldHandle) != NM_Client;
+        public static bool HasAuthority(long actorHandle) => UeHost.ActorHasAuthority(actorHandle) != 0;
+        public static void SetReplicates(long actorHandle, bool replicates, bool replicateMovement = true)
+            => UeHost.ActorSetReplicates(actorHandle, replicates ? 1 : 0, replicateMovement ? 1 : 0);
+    }
+
+    /// <summary>
+    /// Zero-dependency 3D visual/debug rendering primitives (tracers, orbital beams, explosion shockwaves, range rings).
+    /// </summary>
+    public static class UeDebug
+    {
+        public static void DrawLine(long worldHandle, FVector start, FVector end, FLinearColor color, float duration = 0.05f, float thickness = 2.0f)
+        {
+            UeScratch.WriteVector(0, start);
+            UeScratch.WriteVector(24, end);
+            UeScratch.WriteF32(48, color.R);
+            UeScratch.WriteF32(52, color.G);
+            UeScratch.WriteF32(56, color.B);
+            UeScratch.WriteF32(60, color.A);
+            UeHost.WorldDrawDebugLine(worldHandle, 0, duration, thickness);
+        }
+
+        public static void DrawSphere(long worldHandle, FVector center, float radius, FLinearColor color, float duration = 0.1f, float thickness = 2.0f)
+        {
+            UeScratch.WriteVector(0, center);
+            UeScratch.WriteF32(24, color.R);
+            UeScratch.WriteF32(28, color.G);
+            UeScratch.WriteF32(32, color.B);
+            UeScratch.WriteF32(36, color.A);
+            UeHost.WorldDrawDebugSphere(worldHandle, 0, radius, duration, thickness);
+        }
+
+        public static void DrawCylinder(long worldHandle, FVector start, FVector end, float radius, FLinearColor color, float duration = 0.1f, float thickness = 3.0f)
+        {
+            UeScratch.WriteVector(0, start);
+            UeScratch.WriteVector(24, end);
+            UeScratch.WriteF32(48, color.R);
+            UeScratch.WriteF32(52, color.G);
+            UeScratch.WriteF32(56, color.B);
+            UeScratch.WriteF32(60, color.A);
+            UeHost.WorldDrawDebugCylinder(worldHandle, 0, radius, duration, thickness);
+        }
     }
 
     /// <summary>
@@ -1866,6 +1940,29 @@ namespace AvidScript
         public virtual void EndPlay() { }
 
         public long GetWorldHandle() => UeHost.ActorGetWorld(NativeHandle);
+        public bool HasAuthority() => UeHost.ActorHasAuthority(NativeHandle) != 0;
+        public void SetReplicates(bool replicates, bool replicateMovement = true) => UeNet.SetReplicates(NativeHandle, replicates, replicateMovement);
+
+        public long AttachStaticMesh(
+            string meshAssetPath,
+            string materialAssetPath,
+            FVector scale,
+            FVector relativeOffset,
+            bool enableCollision = true,
+            bool setAsRoot = true)
+        {
+            int meshLen = UeScratch.WriteStringUtf16(0, meshAssetPath);
+            int matLen = UeScratch.WriteStringUtf16(512, materialAssetPath);
+            UeScratch.WriteVector(1024, scale);
+            UeScratch.WriteVector(1048, relativeOffset);
+            int flags = (enableCollision ? 1 : 0) | (setAsRoot ? 2 : 0);
+            UeScratch.WriteI32(1072, flags);
+            return UeHost.ActorAttachStaticMesh(NativeHandle, 0, meshLen, 512, matLen, 1024);
+        }
+
+        public bool SetMeshColor(FLinearColor color, float emissive = 1.0f)
+            => UeHost.ActorSetMeshColor(NativeHandle, color.R, color.G, color.B, emissive) != 0;
+
         public bool DestroyActor()
         {
             __AvidIsDestroyed = true;
@@ -2017,6 +2114,59 @@ namespace AvidScript
         {
             int bytes = WriteHitResult(ArgsOffset, value);
             return UeHost.ReflectSetProp(objHandle, propToken, ArgsOffset, bytes) != 0;
+        }
+
+        public static int GetInt(long objHandle, int propToken)
+            => UeHost.ReflectGetProp(objHandle, propToken, OutOffset, 8) >= 4 ? UeScratch.ReadI32(OutOffset) : 0;
+
+        public static bool SetInt(long objHandle, int propToken, int value)
+        {
+            UeScratch.WriteI32(ArgsOffset, value);
+            return UeHost.ReflectSetProp(objHandle, propToken, ArgsOffset, 4) != 0;
+        }
+
+        public static float GetFloat(long objHandle, int propToken)
+            => UeHost.ReflectGetProp(objHandle, propToken, OutOffset, 8) >= 4 ? UeScratch.ReadF32(OutOffset) : 0.0f;
+
+        public static bool SetFloat(long objHandle, int propToken, float value)
+        {
+            UeScratch.WriteF32(ArgsOffset, value);
+            return UeHost.ReflectSetProp(objHandle, propToken, ArgsOffset, 4) != 0;
+        }
+
+        public static bool GetBool(long objHandle, int propToken)
+            => UeHost.ReflectGetProp(objHandle, propToken, OutOffset, 8) >= 4 && UeScratch.ReadI32(OutOffset) != 0;
+
+        public static bool SetBool(long objHandle, int propToken, bool value)
+        {
+            UeScratch.WriteI32(ArgsOffset, value ? 1 : 0);
+            return UeHost.ReflectSetProp(objHandle, propToken, ArgsOffset, 4) != 0;
+        }
+
+        public static string GetString(long objHandle, int propToken)
+        {
+            int bytes = UeHost.ReflectGetProp(objHandle, propToken, OutOffset, MaxOutBytes);
+            if (bytes < 4) return "";
+            int nextOff;
+            return ReadLenPrefixedString(OutOffset, out nextOff);
+        }
+
+        public static bool SetString(long objHandle, int propToken, string value)
+        {
+            int bytes = WriteLenPrefixedString(ArgsOffset, value ?? "");
+            return UeHost.ReflectSetProp(objHandle, propToken, ArgsOffset, bytes) != 0;
+        }
+
+        public static long GetObject(long objHandle, int propToken)
+            => UeHost.ReflectGetProp(objHandle, propToken, OutOffset, 16) >= 8 ? UeScratch.ReadI64(OutOffset) : 0L;
+
+        public static FVector GetVector(long objHandle, int propToken)
+            => UeHost.ReflectGetProp(objHandle, propToken, OutOffset, 32) >= 24 ? UeScratch.ReadVector(OutOffset) : FVector.Zero;
+
+        public static bool SetVector(long objHandle, int propToken, FVector value)
+        {
+            UeScratch.WriteVector(ArgsOffset, value);
+            return UeHost.ReflectSetProp(objHandle, propToken, ArgsOffset, 24) != 0;
         }
 
         public static int ArrayLength(long objHandle, int propToken) => UeHost.ReflectArrayLen(objHandle, propToken);

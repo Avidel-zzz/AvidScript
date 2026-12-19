@@ -21,6 +21,7 @@ public class AvidScriptRuntime : ModuleRules
 			new[]
 			{
 				"Json",
+				"NetCore",
 				"Projects"
 			}
 		);

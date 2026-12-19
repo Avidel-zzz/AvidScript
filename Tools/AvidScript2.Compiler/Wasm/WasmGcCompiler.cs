@@ -344,7 +344,7 @@ public sealed class WasmGcCompiler
             }
             else
             {
-                EmitDefaultInitConst(b, WasmModulePlan.ToStackValType(f.FieldType));
+                EmitDefaultInitConst(b, f.StorageType.Kind is WasmKind.I8 or WasmKind.I16 ? WasmValType.I32 : f.StorageType);
             }
         }
         b.EmitStructNew(st.WasmTypeIdx);
@@ -410,7 +410,7 @@ public sealed class WasmGcCompiler
             if (f.FieldType.Kind == CilTypeKind.Struct)
                 b.EmitCall(_plan.Structs[f.FieldType.Key].NewDefaultFuncIdx);
             else
-                EmitDefaultInitConst(b, WasmModulePlan.ToStackValType(f.FieldType));
+                EmitDefaultInitConst(b, f.StorageType.Kind is WasmKind.I8 or WasmKind.I16 ? WasmValType.I32 : f.StorageType);
             b.EmitStructSet(st.WasmTypeIdx, f.WasmFieldIndex);
         }
         b.EmitEnd();
@@ -843,7 +843,7 @@ public sealed class WasmGcCompiler
         // Build hierarchical exception region tree
         var rootRegion = BuildRegionTree(body, blocks, offsetToBlock, ctx);
 
-        // Allocate WASM locals
+        // Allocate WASM locals (lazily allocate pc, spill, and scratch temp locals only when actually used!)
         var extraLocals = new List<WasmValType>();
         int AllocLocal(WasmValType vt)
         {
@@ -859,65 +859,81 @@ public sealed class WasmGcCompiler
             argCellLocals[aIdx] = AllocLocal(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx));
         }
 
-        // CIL locals mapping
+        // CIL locals mapping (use refined concrete WasmGC types for non-addr-taken invariant arrays,
+        // strings, and classes so inner loops avoid redundant ref.cast and type_id ldlen dispatch!)
         var cilLocalIdx = new int[cilLocals.Length];
+        var cilLocalWasmTypes = new WasmValType[cilLocals.Length];
         for (int i = 0; i < cilLocals.Length; i++)
         {
-            cilLocalIdx[i] = addrTakenLocals.Contains(i)
-                ? AllocLocal(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx))
-                : AllocLocal(WasmModulePlan.ToStackValType(cilLocals[i]));
+            if (addrTakenLocals.Contains(i))
+            {
+                cilLocalWasmTypes[i] = WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx);
+            }
+            else
+            {
+                cilLocalWasmTypes[i] = GetRefinedLocalValType(cilLocals[i]);
+            }
+            cilLocalIdx[i] = AllocLocal(cilLocalWasmTypes[i]);
         }
 
-        int pcLocal = AllocLocal(WasmValType.I32);
-
-        // Allocate locals for exception regions
+        // Allocate locals for exception regions (only when try/catch/finally exists)
         AllocateRegionLocals(rootRegion, AllocLocal);
 
         // Compute stack shapes at every basic block entry (abstract interpretation)
         ComputeBlockEntryStacks(blocks, offsetToBlock, body.ExceptionRegions, argTypes, cilLocals, ctx);
 
-        // Allocate cross-block spill locals (at least 8 slots for multi-arg calls/newobj)
-        int maxEntryDepth = Math.Max(8, blocks.Max(bl => bl.EntryStack?.Count ?? 0));
-        var spillI32 = new int[maxEntryDepth];
-        var spillI64 = new int[maxEntryDepth];
-        var spillF32 = new int[maxEntryDepth];
-        var spillF64 = new int[maxEntryDepth];
-        var spillObj = new int[maxEntryDepth];
-        for (int d = 0; d < maxEntryDepth; d++)
+        // Lazy pcLocal (WebAssembly guarantees i32 locals are zero-initialized to block 0!)
+        int pcLocal = -1;
+        int GetPcLocal() => pcLocal >= 0 ? pcLocal : (pcLocal = AllocLocal(WasmValType.I32));
+
+        // Lazy cross-block spill locals (only allocated when a method actually carries values across branches/newobj/calls)
+        var spillLocals = new Dictionary<(int Depth, WasmKind Kind), int>();
+        int GetSpillLocal(int depth, WasmValType vt)
         {
-            spillI32[d] = AllocLocal(WasmValType.I32);
-            spillI64[d] = AllocLocal(WasmValType.I64);
-            spillF32[d] = AllocLocal(WasmValType.F32);
-            spillF64[d] = AllocLocal(WasmValType.F64);
-            spillObj[d] = AllocLocal(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx));
+            WasmKind normKind = vt.Kind is WasmKind.I32 or WasmKind.I64 or WasmKind.F32 or WasmKind.F64
+                ? vt.Kind
+                : WasmKind.RefNull;
+            var key = (depth, normKind);
+            if (!spillLocals.TryGetValue(key, out int idx))
+            {
+                WasmValType allocVt = normKind == WasmKind.RefNull
+                    ? WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)
+                    : new WasmValType(normKind);
+                idx = AllocLocal(allocVt);
+                spillLocals[key] = idx;
+            }
+            return idx;
         }
 
-        // Scratch temps for swap/dup/stfld/stelem/call
-        int tmpI32A = AllocLocal(WasmValType.I32);
-        int tmpI32B = AllocLocal(WasmValType.I32);
-        int tmpI64A = AllocLocal(WasmValType.I64);
-        int tmpF32A = AllocLocal(WasmValType.F32);
-        int tmpF64A = AllocLocal(WasmValType.F64);
-        int tmpObjA = AllocLocal(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx));
-        int tmpObjB = AllocLocal(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx));
-
-        int GetSpillLocal(int depth, WasmValType vt) => vt.Kind switch
-        {
-            WasmKind.I32 => spillI32[depth],
-            WasmKind.I64 => spillI64[depth],
-            WasmKind.F32 => spillF32[depth],
-            WasmKind.F64 => spillF64[depth],
-            _ => spillObj[depth]
-        };
+        // Lazy scratch temps for swap/dup/stfld/stelem/call
+        int tmpI32A = -1, tmpI32B = -1, tmpI64A = -1, tmpF32A = -1, tmpF64A = -1, tmpObjA = -1, tmpObjB = -1;
+        int GetTmpI32A() => tmpI32A >= 0 ? tmpI32A : (tmpI32A = AllocLocal(WasmValType.I32));
+        int GetTmpI32B() => tmpI32B >= 0 ? tmpI32B : (tmpI32B = AllocLocal(WasmValType.I32));
+        int GetTmpI64A() => tmpI64A >= 0 ? tmpI64A : (tmpI64A = AllocLocal(WasmValType.I64));
+        int GetTmpF32A() => tmpF32A >= 0 ? tmpF32A : (tmpF32A = AllocLocal(WasmValType.F32));
+        int GetTmpF64A() => tmpF64A >= 0 ? tmpF64A : (tmpF64A = AllocLocal(WasmValType.F64));
+        int GetTmpObjA() => tmpObjA >= 0 ? tmpObjA : (tmpObjA = AllocLocal(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)));
+        int GetTmpObjB() => tmpObjB >= 0 ? tmpObjB : (tmpObjB = AllocLocal(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)));
 
         int GetTmpLocal(WasmValType vt, bool second = false) => vt.Kind switch
         {
-            WasmKind.I32 => second ? tmpI32B : tmpI32A,
-            WasmKind.I64 => tmpI64A,
-            WasmKind.F32 => tmpF32A,
-            WasmKind.F64 => tmpF64A,
-            _ => second ? tmpObjB : tmpObjA
+            WasmKind.I32 => second ? GetTmpI32B() : GetTmpI32A(),
+            WasmKind.I64 => GetTmpI64A(),
+            WasmKind.F32 => GetTmpF32A(),
+            WasmKind.F64 => GetTmpF64A(),
+            _ => second ? GetTmpObjB() : GetTmpObjA()
         };
+
+        var blockSummaries = new StructuredCfgBuilder.BlockSummary[blocks.Count];
+        for (int i = 0; i < blocks.Count; i++)
+        {
+            blockSummaries[i] = new StructuredCfgBuilder.BlockSummary
+            {
+                Id = blocks[i].Id,
+                Instructions = blocks[i].Instructions,
+                EntryStack = blocks[i].EntryStack
+            };
+        }
 
         // Emit code buffer
         var code = new WasmByteBuffer(512);
@@ -960,10 +976,6 @@ public sealed class WasmGcCompiler
             }
         }
 
-        // Start execution at block 0
-        code.EmitI32Const(0);
-        code.EmitLocalSet(pcLocal);
-
         DebugMethodInfo? dbgMethod = null;
         if (_debugMap != null && _plan.DebugEnterFuncIdx >= 0 && _debugMap.TryGetMethod(method.Key.MethodHandle, out var foundDbg))
         {
@@ -973,11 +985,11 @@ public sealed class WasmGcCompiler
         }
 
         var emitCtx = new MethodEmitState(
-            method, ctx, argTypes, cilLocals, argCellLocals, addrTakenLocals, cilLocalIdx,
-            pcLocal, blocks, offsetToBlock, GetSpillLocal, GetTmpLocal,
-            tmpI32A, tmpI32B, tmpObjA, tmpObjB, dbgMethod);
+            method, ctx, argTypes, cilLocals, argCellLocals, addrTakenLocals, cilLocalIdx, cilLocalWasmTypes,
+            GetPcLocal, blocks, blockSummaries, offsetToBlock, GetSpillLocal, GetTmpLocal,
+            GetTmpI32A, GetTmpI32B, GetTmpObjA, GetTmpObjB, dbgMethod);
 
-        EmitRegion(code, rootRegion, emitCtx, enclosingCatchExnLocal: -1);
+        EmitRegion(code, rootRegion, emitCtx, enclosingCatchExnLocal: -1, isRootRegion: true, knownEntryBlock: 0);
 
         // End of function fallback (if control exits root region without explicit ret)
         if (method.Signature.ReturnType.Kind != CilTypeKind.Void)
@@ -991,36 +1003,110 @@ public sealed class WasmGcCompiler
         }
         code.EmitEnd();
 
-        // Prepend locals header
-        var fullBody = new WasmByteBuffer(code.Length + extraLocals.Count * 4 + 8);
-        fullBody.WriteUleb32(extraLocals.Count);
+        // Prepend run-length-encoded locals header
+        var runs = new List<(int Count, WasmValType Type)>();
         foreach (var vt in extraLocals)
         {
-            fullBody.WriteUleb32(1);
+            if (runs.Count > 0 && runs[^1].Type == vt)
+                runs[^1] = (runs[^1].Count + 1, vt);
+            else
+                runs.Add((1, vt));
+        }
+        var fullBody = new WasmByteBuffer(code.Length + runs.Count * 4 + 8);
+        fullBody.WriteUleb32(runs.Count);
+        foreach (var (count, vt) in runs)
+        {
+            fullBody.WriteUleb32(count);
             vt.WriteTo(fullBody);
         }
         fullBody.WriteBuffer(code);
         return fullBody;
     }
 
-    private sealed record MethodEmitState(
-        WasmMethodInfo Method,
-        GenericContext GenCtx,
-        List<CilType> ArgTypes,
-        System.Collections.Immutable.ImmutableArray<CilType> CilLocals,
-        Dictionary<int, int> ArgCellLocals,
-        HashSet<int> AddrTakenLocals,
-        int[] CilLocalIdx,
-        int PcLocal,
-        List<BasicBlock> Blocks,
-        Dictionary<int, int> OffsetToBlock,
-        Func<int, WasmValType, int> GetSpillLocal,
-        Func<WasmValType, bool, int> GetTmpLocal,
-        int TmpI32A,
-        int TmpI32B,
-        int TmpObjA,
-        int TmpObjB,
-        DebugMethodInfo? DebugMethod);
+    private WasmValType GetRefinedLocalValType(CilType t)
+    {
+        if (t.Kind == CilTypeKind.String)
+            return WasmValType.RefNull(WasmModulePlan.StringTypeIdx);
+        if (t.Kind == CilTypeKind.Array && t.ElementType != null
+            && (t.ElementType.IsPrimitiveScalar || t.ElementType.Kind is CilTypeKind.Struct or CilTypeKind.String)
+            && _plan.Arrays.TryGetValue(WasmModulePlan.CanonicalArrayKey(t.ElementType), out var ai))
+            return WasmValType.RefNull(ai.WrapperStructTypeIdx);
+        if (t.Kind == CilTypeKind.Class && _plan.Structs.TryGetValue(t.Key, out var st))
+            return WasmValType.RefNull(st.WasmTypeIdx);
+        return WasmModulePlan.ToStackValType(t);
+    }
+
+    private sealed class MethodEmitState
+    {
+        public WasmMethodInfo Method { get; }
+        public GenericContext GenCtx { get; }
+        public List<CilType> ArgTypes { get; }
+        public System.Collections.Immutable.ImmutableArray<CilType> CilLocals { get; }
+        public Dictionary<int, int> ArgCellLocals { get; }
+        public HashSet<int> AddrTakenLocals { get; }
+        public int[] CilLocalIdx { get; }
+        public WasmValType[] CilLocalWasmTypes { get; }
+        public List<BasicBlock> Blocks { get; }
+        public StructuredCfgBuilder.BlockSummary[] BlockSummaries { get; }
+        public Dictionary<int, int> OffsetToBlock { get; }
+        public Func<int, WasmValType, int> GetSpillLocal { get; }
+        public Func<WasmValType, bool, int> GetTmpLocal { get; }
+        public DebugMethodInfo? DebugMethod { get; }
+
+        private readonly Func<int> _getPcLocal;
+        private readonly Func<int> _getTmpI32A;
+        private readonly Func<int> _getTmpI32B;
+        private readonly Func<int> _getTmpObjA;
+        private readonly Func<int> _getTmpObjB;
+
+        public int PcLocal => _getPcLocal();
+        public int TmpI32A => _getTmpI32A();
+        public int TmpI32B => _getTmpI32B();
+        public int TmpObjA => _getTmpObjA();
+        public int TmpObjB => _getTmpObjB();
+
+        public MethodEmitState(
+            WasmMethodInfo method,
+            GenericContext genCtx,
+            List<CilType> argTypes,
+            System.Collections.Immutable.ImmutableArray<CilType> cilLocals,
+            Dictionary<int, int> argCellLocals,
+            HashSet<int> addrTakenLocals,
+            int[] cilLocalIdx,
+            WasmValType[] cilLocalWasmTypes,
+            Func<int> getPcLocal,
+            List<BasicBlock> blocks,
+            StructuredCfgBuilder.BlockSummary[] blockSummaries,
+            Dictionary<int, int> offsetToBlock,
+            Func<int, WasmValType, int> getSpillLocal,
+            Func<WasmValType, bool, int> getTmpLocal,
+            Func<int> getTmpI32A,
+            Func<int> getTmpI32B,
+            Func<int> getTmpObjA,
+            Func<int> getTmpObjB,
+            DebugMethodInfo? debugMethod)
+        {
+            Method = method;
+            GenCtx = genCtx;
+            ArgTypes = argTypes;
+            CilLocals = cilLocals;
+            ArgCellLocals = argCellLocals;
+            AddrTakenLocals = addrTakenLocals;
+            CilLocalIdx = cilLocalIdx;
+            CilLocalWasmTypes = cilLocalWasmTypes;
+            _getPcLocal = getPcLocal;
+            Blocks = blocks;
+            BlockSummaries = blockSummaries;
+            OffsetToBlock = offsetToBlock;
+            GetSpillLocal = getSpillLocal;
+            GetTmpLocal = getTmpLocal;
+            _getTmpI32A = getTmpI32A;
+            _getTmpI32B = getTmpI32B;
+            _getTmpObjA = getTmpObjA;
+            _getTmpObjB = getTmpObjB;
+            DebugMethod = debugMethod;
+        }
+    }
 
     private List<BasicBlock> BuildBasicBlocks(DecodedCilBody body, out Dictionary<int, int> offsetToBlock)
     {
@@ -1466,7 +1552,36 @@ public sealed class WasmGcCompiler
         if (count > 0) st.RemoveRange(st.Count - count, count);
     }
 
-    private void EmitRegion(WasmByteBuffer b, RegionNode region, MethodEmitState state, int enclosingCatchExnLocal)
+    private void EmitRegion(
+        WasmByteBuffer b,
+        RegionNode region,
+        MethodEmitState state,
+        int enclosingCatchExnLocal,
+        bool isRootRegion = false,
+        int knownEntryBlock = -1)
+    {
+        // Fast path: pure basic-block single-entry reducible region -> direct structured WASM control flow
+        // (direct block/loop/br_if, loop header rotation, 1-pred block coalescing, 0 pc/br_table overhead!)
+        if (region.ChildGroups.Count == 0 && knownEntryBlock >= 0 && region.DirectBlocks.Count > 0)
+        {
+            var plan = StructuredCfgBuilder.TryBuild(
+                state.BlockSummaries,
+                state.OffsetToBlock,
+                region.CoveredBlocks,
+                knownEntryBlock,
+                isRootRegion,
+                allowTransformations: state.DebugMethod == null);
+            if (plan != null)
+            {
+                EmitStructuredRegion(b, plan, state, enclosingCatchExnLocal);
+                return;
+            }
+        }
+
+        EmitRegionBrTable(b, region, state, enclosingCatchExnLocal);
+    }
+
+    private void EmitRegionBrTable(WasmByteBuffer b, RegionNode region, MethodEmitState state, int enclosingCatchExnLocal)
     {
         // Entries dispatched by this region: DirectBlocks + ChildGroups
         var entries = new List<(bool IsGroup, int BlockId, RegionNode? Group)>();
@@ -1531,14 +1646,503 @@ public sealed class WasmGcCompiler
         b.EmitEnd(); // closes $exit_region
     }
 
+    private void EmitStructuredRegion(WasmByteBuffer b, StructuredCfgPlan plan, MethodEmitState s, int enclosingCatchExnLocal)
+    {
+        var activeScopes = new List<StructuredScopeOpen>();
+        if (plan.NeedsRegionExitBlock)
+        {
+            b.EmitBlockVoid(); // outermost $region_exit (index 0)
+            activeScopes.Add(new StructuredScopeOpen(IsLoop: false, TargetPos: -1, LoopEndPos: -1));
+        }
+
+        int RegionExitDepth(int extraNesting = 0) => (activeScopes.Count - 1) + extraNesting;
+
+        int LabelDepthForNode(int targetNodeId, int currentPos, int extraNesting = 0)
+        {
+            int targetPos = plan.NodeIdToPos[targetNodeId];
+            bool wantLoop = targetPos <= currentPos;
+            for (int idx = activeScopes.Count - 1; idx >= 0; idx--)
+            {
+                var sc = activeScopes[idx];
+                if (sc.IsLoop == wantLoop && sc.TargetPos == targetPos)
+                    return (activeScopes.Count - 1 - idx) + extraNesting;
+            }
+            throw new InvalidOperationException(
+                $"Structured CFG missing {(wantLoop ? "loop" : "block")} label for targetPos={targetPos} from pos={currentPos} in {s.Method.Key}");
+        }
+
+        void SpillStack(List<WasmValType> stack)
+        {
+            for (int d = stack.Count - 1; d >= 0; d--)
+                b.EmitLocalSet(s.GetSpillLocal(d, stack[d]));
+        }
+
+        void EmitUnconditionalTarget(CfgTarget target, int currentPos, int extraNesting = 0)
+        {
+            if (target.IsExternal)
+            {
+                if (target.IsNone)
+                {
+                    if (plan.NeedsRegionExitBlock)
+                    {
+                        b.EmitI32Const(-1);
+                        b.EmitLocalSet(s.PcLocal);
+                        b.EmitBr(RegionExitDepth(extraNesting));
+                    }
+                    return;
+                }
+                b.EmitI32Const(target.Id);
+                b.EmitLocalSet(s.PcLocal);
+                b.EmitBr(RegionExitDepth(extraNesting));
+                return;
+            }
+
+            int dstPos = plan.NodeIdToPos[target.Id];
+            if (extraNesting == 0 && dstPos == currentPos + 1)
+                return; // zero-cost fallthrough!
+            b.EmitBr(LabelDepthForNode(target.Id, currentPos, extraNesting));
+        }
+
+        void EmitCondJumpToTarget(CfgTarget target, int currentPos)
+        {
+            if (target.IsExternal)
+            {
+                b.EmitIfVoid();
+                if (target.IsNone)
+                {
+                    b.EmitI32Const(-1);
+                    b.EmitLocalSet(s.PcLocal);
+                }
+                else
+                {
+                    b.EmitI32Const(target.Id);
+                    b.EmitLocalSet(s.PcLocal);
+                }
+                b.EmitBr(RegionExitDepth(extraNesting: 1));
+                b.EmitEnd();
+                return;
+            }
+
+            b.EmitBrIf(LabelDepthForNode(target.Id, currentPos));
+        }
+
+        int n = plan.OrderedNodes.Count;
+        for (int p = 0; p < n; p++)
+        {
+            for (int c = 0; c < plan.CloseCountBeforePos[p]; c++)
+            {
+                activeScopes.RemoveAt(activeScopes.Count - 1);
+                b.EmitEnd();
+            }
+
+            foreach (var sc in plan.OpensAtPos[p])
+            {
+                if (sc.IsLoop) b.EmitLoopVoid();
+                else b.EmitBlockVoid();
+                activeScopes.Add(sc);
+            }
+
+            var node = plan.OrderedNodes[p];
+            var stack = new List<WasmValType>(node.EntryStack);
+            for (int d = 0; d < stack.Count; d++)
+            {
+                b.EmitLocalGet(s.GetSpillLocal(d, stack[d]));
+            }
+
+            // Detect compare + brtrue/brfalse fusion at the end of node.Instructions
+            int bodyEnd = node.Instructions.Count;
+            int fusedKind = 0; // 0=none, 1=ldnull+ceq, 2=ldnull+cgt.un, 3=ldc.i4.0+ceq, 4=cmp(ceq/clt/clt.un/cgt/cgt.un)
+            ILOpCode fusedCmpOp = default;
+            if (node.TermKind == CfgTerminatorKind.CondBranch
+                && node.TerminatorInstruction is { } termIns
+                && termIns.OpCode is ILOpCode.Brfalse or ILOpCode.Brfalse_s or ILOpCode.Brtrue or ILOpCode.Brtrue_s
+                && node.BranchTarget != node.FallthroughTarget
+                && bodyEnd >= 1
+                && !HasDebugStep(s, termIns))
+            {
+                var lastBody = node.Instructions[bodyEnd - 1];
+                if (!HasDebugStep(s, lastBody))
+                {
+                    if (bodyEnd >= 2 && lastBody.OpCode == ILOpCode.Ceq
+                        && node.Instructions[bodyEnd - 2].OpCode == ILOpCode.Ldnull
+                        && !HasDebugStep(s, node.Instructions[bodyEnd - 2]))
+                    {
+                        fusedKind = 1;
+                        bodyEnd -= 2;
+                    }
+                    else if (bodyEnd >= 2 && lastBody.OpCode == ILOpCode.Cgt_un
+                        && node.Instructions[bodyEnd - 2].OpCode == ILOpCode.Ldnull
+                        && !HasDebugStep(s, node.Instructions[bodyEnd - 2]))
+                    {
+                        fusedKind = 2;
+                        bodyEnd -= 2;
+                    }
+                    else if (bodyEnd >= 2 && lastBody.OpCode == ILOpCode.Ceq
+                        && node.Instructions[bodyEnd - 2].OpCode == ILOpCode.Ldc_i4_0
+                        && !HasDebugStep(s, node.Instructions[bodyEnd - 2]))
+                    {
+                        fusedKind = 3;
+                        bodyEnd -= 2;
+                    }
+                    else if (lastBody.OpCode is ILOpCode.Ceq or ILOpCode.Clt or ILOpCode.Clt_un or ILOpCode.Cgt or ILOpCode.Cgt_un)
+                    {
+                        fusedKind = 4;
+                        fusedCmpOp = lastBody.OpCode;
+                        bodyEnd -= 1;
+                    }
+                }
+            }
+
+            CilType? constrainedType = null;
+            bool dummyTerm = false;
+            EmitBodyInstructions(b, node.Instructions, bodyEnd, stack, s, ref constrainedType, enclosingCatchExnLocal,
+                static _ => { }, 0, 0, ref dummyTerm);
+
+            if (node.TerminatorInstruction is { } dbgTerm && HasDebugStep(s, dbgTerm))
+            {
+                var dbgSp = s.DebugMethod!.OffsetToPoint[dbgTerm.Offset];
+                b.EmitI32Const(s.DebugMethod.Id);
+                b.EmitI32Const(dbgSp.Line);
+                b.EmitI32Const(dbgSp.Column);
+                b.EmitCall(_plan.DebugStepFuncIdx);
+            }
+
+            switch (node.TermKind)
+            {
+                case CfgTerminatorKind.Fallthrough:
+                case CfgTerminatorKind.Jump:
+                    SpillStack(stack);
+                    EmitUnconditionalTarget(node.FallthroughTarget, p);
+                    break;
+
+                case CfgTerminatorKind.Leave:
+                    while (stack.Count > 0) { b.EmitDrop(); Pop(stack, 1); }
+                    EmitUnconditionalTarget(node.FallthroughTarget, p);
+                    break;
+
+                case CfgTerminatorKind.CondBranch:
+                {
+                    var term = node.TerminatorInstruction!;
+                    var t = node.BranchTarget;
+                    var f = node.FallthroughTarget;
+
+                    if (t == f)
+                    {
+                        // Degenerate conditional branch where taken & fallthrough target the same block
+                        if (term.OpCode is ILOpCode.Brfalse or ILOpCode.Brfalse_s or ILOpCode.Brtrue or ILOpCode.Brtrue_s)
+                        {
+                            b.EmitDrop();
+                            Pop(stack, 1);
+                        }
+                        else
+                        {
+                            b.EmitDrop();
+                            b.EmitDrop();
+                            Pop(stack, 2);
+                        }
+                        SpillStack(stack);
+                        EmitUnconditionalTarget(t, p);
+                        break;
+                    }
+
+                    bool fIsNext = !f.IsExternal && plan.NodeIdToPos[f.Id] == p + 1;
+                    bool tIsNext = !t.IsExternal && plan.NodeIdToPos[t.Id] == p + 1;
+                    bool invert = !fIsNext && tIsNext;
+                    CfgTarget jumpTarget = invert ? f : t;
+                    CfgTarget otherTarget = invert ? t : f;
+
+                    // Emit condition producing a single i32 (1 = take jumpTarget)
+                    if (fusedKind == 1)
+                    {
+                        // ldnull + ceq + brtrue/brfalse
+                        bool isTrue = term.OpCode is ILOpCode.Brtrue or ILOpCode.Brtrue_s;
+                        bool wantNull = invert ? !isTrue : isTrue;
+                        Pop(stack, 1);
+                        b.EmitRefIsNull();
+                        if (!wantNull) b.WriteByte(0x45); // i32.eqz
+                    }
+                    else if (fusedKind == 2)
+                    {
+                        // ldnull + cgt.un (ref != null) + brtrue/brfalse
+                        bool isTrue = term.OpCode is ILOpCode.Brtrue or ILOpCode.Brtrue_s;
+                        bool wantNonNull = invert ? !isTrue : isTrue;
+                        Pop(stack, 1);
+                        b.EmitRefIsNull();
+                        if (wantNonNull) b.WriteByte(0x45); // i32.eqz
+                    }
+                    else if (fusedKind == 3)
+                    {
+                        // ldc.i4.0 + ceq (val == 0) + brtrue/brfalse
+                        bool isTrue = term.OpCode is ILOpCode.Brtrue or ILOpCode.Brtrue_s;
+                        bool wantZero = invert ? !isTrue : isTrue;
+                        var top = stack[^1];
+                        Pop(stack, 1);
+                        if (top.IsRef)
+                        {
+                            b.EmitRefIsNull();
+                            if (!wantZero) b.WriteByte(0x45);
+                        }
+                        else if (top.Kind == WasmKind.I64)
+                        {
+                            b.WriteByte(0x50); // i64.eqz
+                            if (!wantZero) b.WriteByte(0x45);
+                        }
+                        else
+                        {
+                            if (wantZero) b.WriteByte(0x45); // i32.eqz (else raw i32 is already truthy!)
+                        }
+                    }
+                    else if (fusedKind == 4)
+                    {
+                        bool isTrue = term.OpCode is ILOpCode.Brtrue or ILOpCode.Brtrue_s;
+                        bool wantTrue = invert ? !isTrue : isTrue;
+                        var vt = stack[^2];
+                        Pop(stack, 2);
+                        var ck = fusedCmpOp switch
+                        {
+                            ILOpCode.Ceq => CompareKind.Eq,
+                            ILOpCode.Clt => CompareKind.LtS,
+                            ILOpCode.Clt_un => CompareKind.LtU,
+                            ILOpCode.Cgt => CompareKind.GtS,
+                            _ => vt.IsRef ? CompareKind.Ne : CompareKind.GtU
+                        };
+                        EmitCompareWithSense(b, vt, ck, wantTrue);
+                    }
+                    else if (term.OpCode is ILOpCode.Brfalse or ILOpCode.Brfalse_s or ILOpCode.Brtrue or ILOpCode.Brtrue_s)
+                    {
+                        bool isTrue = term.OpCode is ILOpCode.Brtrue or ILOpCode.Brtrue_s;
+                        bool wantTrue = invert ? !isTrue : isTrue;
+                        var top = stack[^1];
+                        Pop(stack, 1);
+                        if (top.IsRef)
+                        {
+                            b.EmitRefIsNull();
+                            if (wantTrue) b.WriteByte(0x45);
+                        }
+                        else if (top.Kind == WasmKind.I64)
+                        {
+                            b.WriteByte(0x50);
+                            if (wantTrue) b.WriteByte(0x45);
+                        }
+                        else
+                        {
+                            if (!wantTrue) b.WriteByte(0x45);
+                        }
+                    }
+                    else
+                    {
+                        var vt = stack[^2];
+                        Pop(stack, 2);
+                        var ck = term.OpCode switch
+                        {
+                            ILOpCode.Beq or ILOpCode.Beq_s => CompareKind.Eq,
+                            ILOpCode.Bne_un or ILOpCode.Bne_un_s => CompareKind.Ne,
+                            ILOpCode.Bgt or ILOpCode.Bgt_s => CompareKind.GtS,
+                            ILOpCode.Bgt_un or ILOpCode.Bgt_un_s => CompareKind.GtU,
+                            ILOpCode.Bge or ILOpCode.Bge_s => CompareKind.GeS,
+                            ILOpCode.Bge_un or ILOpCode.Bge_un_s => CompareKind.GeU,
+                            ILOpCode.Blt or ILOpCode.Blt_s => CompareKind.LtS,
+                            ILOpCode.Blt_un or ILOpCode.Blt_un_s => CompareKind.LtU,
+                            ILOpCode.Ble or ILOpCode.Ble_s => CompareKind.LeS,
+                            _ => CompareKind.LeU
+                        };
+                        EmitCompareWithSense(b, vt, ck, wantTrue: !invert);
+                    }
+
+                    // If surviving stack is non-empty, save condition and spill surviving stack once for BOTH paths
+                    if (stack.Count > 0)
+                    {
+                        b.EmitLocalSet(s.TmpI32B);
+                        SpillStack(stack);
+                        b.EmitLocalGet(s.TmpI32B);
+                    }
+
+                    EmitCondJumpToTarget(jumpTarget, p);
+                    if (!fIsNext && !tIsNext)
+                    {
+                        EmitUnconditionalTarget(otherTarget, p);
+                    }
+                    break;
+                }
+
+                case CfgTerminatorKind.Switch:
+                {
+                    Pop(stack, 1);
+                    var targets = node.SwitchTargets!;
+                    var fall = node.FallthroughTarget;
+                    bool allInternal = !fall.IsExternal && targets.All(x => !x.IsExternal);
+
+                    if (stack.Count > 0)
+                    {
+                        b.EmitLocalSet(s.TmpI32A);
+                        SpillStack(stack);
+                        if (allInternal) b.EmitLocalGet(s.TmpI32A);
+                    }
+                    else if (!allInternal)
+                    {
+                        b.EmitLocalSet(s.TmpI32A);
+                    }
+
+                    if (allInternal)
+                    {
+                        var labels = new int[targets.Length];
+                        for (int i = 0; i < targets.Length; i++)
+                            labels[i] = LabelDepthForNode(targets[i].Id, p);
+                        int defLabel = LabelDepthForNode(fall.Id, p);
+                        b.EmitBrTable(labels, defLabel);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < targets.Length; i++)
+                        {
+                            b.EmitLocalGet(s.TmpI32A);
+                            b.EmitI32Const(i);
+                            b.WriteByte(0x46); // i32.eq
+                            EmitCondJumpToTarget(targets[i], p);
+                        }
+                        EmitUnconditionalTarget(fall, p);
+                    }
+                    break;
+                }
+
+                case CfgTerminatorKind.Return:
+                    if (s.Method.Signature.ReturnType.Kind == CilTypeKind.Struct)
+                    {
+                        b.EmitCall(_plan.Structs[s.Method.Signature.ReturnType.Key].CloneFuncIdx);
+                    }
+                    if (s.DebugMethod != null && _plan.DebugExitFuncIdx >= 0)
+                    {
+                        b.EmitI32Const(s.DebugMethod.Id);
+                        b.EmitCall(_plan.DebugExitFuncIdx);
+                    }
+                    b.EmitReturn();
+                    stack.Clear();
+                    break;
+
+                case CfgTerminatorKind.Throw:
+                    b.EmitThrow(0);
+                    stack.Clear();
+                    break;
+
+                case CfgTerminatorKind.Rethrow:
+                    b.EmitLocalGet(enclosingCatchExnLocal);
+                    b.EmitThrow(0);
+                    stack.Clear();
+                    break;
+
+                case CfgTerminatorKind.Endfinally:
+                    b.EmitI32Const(-1);
+                    b.EmitLocalSet(s.PcLocal);
+                    b.EmitBr(RegionExitDepth());
+                    stack.Clear();
+                    break;
+            }
+        }
+
+        // Close scopes ending after the last block
+        for (int c = 0; c < plan.CloseCountBeforePos[n]; c++)
+        {
+            activeScopes.RemoveAt(activeScopes.Count - 1);
+            b.EmitEnd();
+        }
+
+        if (plan.NeedsRegionExitBlock)
+        {
+            activeScopes.RemoveAt(activeScopes.Count - 1);
+            b.EmitEnd();
+        }
+    }
+
+    private static bool HasDebugStep(MethodEmitState s, CilInstruction ins)
+        => s.DebugMethod != null && s.DebugMethod.OffsetToPoint.ContainsKey(ins.Offset);
+
+    private static bool TryGetLdlocIndex(CilInstruction ins, out int localIdx)
+    {
+        switch (ins.OpCode)
+        {
+            case ILOpCode.Ldloc_0: localIdx = 0; return true;
+            case ILOpCode.Ldloc_1: localIdx = 1; return true;
+            case ILOpCode.Ldloc_2: localIdx = 2; return true;
+            case ILOpCode.Ldloc_3: localIdx = 3; return true;
+            case ILOpCode.Ldloc_s:
+            case ILOpCode.Ldloc:
+                localIdx = ins.IntArg; return true;
+            default:
+                localIdx = -1; return false;
+        }
+    }
+
+    private static bool TryGetLdargIndex(CilInstruction ins, out int argIdx)
+    {
+        switch (ins.OpCode)
+        {
+            case ILOpCode.Ldarg_0: argIdx = 0; return true;
+            case ILOpCode.Ldarg_1: argIdx = 1; return true;
+            case ILOpCode.Ldarg_2: argIdx = 2; return true;
+            case ILOpCode.Ldarg_3: argIdx = 3; return true;
+            case ILOpCode.Ldarg_s:
+            case ILOpCode.Ldarg:
+                argIdx = ins.IntArg; return true;
+            default:
+                argIdx = -1; return false;
+        }
+    }
+
+    private static CompareKind InvertCompareKind(CompareKind ck) => ck switch
+    {
+        CompareKind.Eq => CompareKind.Ne,
+        CompareKind.Ne => CompareKind.Eq,
+        CompareKind.LtS => CompareKind.GeS,
+        CompareKind.GeS => CompareKind.LtS,
+        CompareKind.LtU => CompareKind.GeU,
+        CompareKind.GeU => CompareKind.LtU,
+        CompareKind.GtS => CompareKind.LeS,
+        CompareKind.LeS => CompareKind.GtS,
+        CompareKind.GtU => CompareKind.LeU,
+        CompareKind.LeU => CompareKind.GtU,
+        _ => ck
+    };
+
+    private static void EmitCompareWithSense(WasmByteBuffer b, WasmValType vt, CompareKind ck, bool wantTrue)
+    {
+        if (vt.IsRef || vt.Kind is WasmKind.I32 or WasmKind.I64)
+        {
+            EmitCompare(b, vt, wantTrue ? ck : InvertCompareKind(ck));
+            return;
+        }
+
+        // IEEE-754 floating-point exact ordered vs unordered (NaN-safe) lowering:
+        //   Ordered:   Eq(eq), LtS(lt), GtS(gt), LeS(le), GeS(ge)  [false on NaN]
+        //   Unordered: Ne(ne), LtU(!ge), GtU(!le), LeU(!gt), GeU(!lt) [true on NaN]
+        // Negating an unordered compare cancels the i32.eqz directly!
+        if (!wantTrue)
+        {
+            switch (ck)
+            {
+                case CompareKind.Eq: EmitCompare(b, vt, CompareKind.Ne); return;
+                case CompareKind.Ne: EmitCompare(b, vt, CompareKind.Eq); return;
+                case CompareKind.LtU: EmitCompare(b, vt, CompareKind.GeS); return;
+                case CompareKind.GtU: EmitCompare(b, vt, CompareKind.LeS); return;
+                case CompareKind.LeU: EmitCompare(b, vt, CompareKind.GtS); return;
+                case CompareKind.GeU: EmitCompare(b, vt, CompareKind.LtS); return;
+                default:
+                    EmitCompare(b, vt, ck);
+                    b.WriteByte(0x45); // i32.eqz
+                    return;
+            }
+        }
+        EmitCompare(b, vt, ck);
+    }
+
     private void EmitExceptionGroup(WasmByteBuffer b, RegionNode group, MethodEmitState state, int enclosingCatchExnLocal)
     {
         if (group.IsTryCatchGroup)
         {
+            int tryEntryBlk = state.OffsetToBlock.TryGetValue(group.TryBody!.StartOffset, out int tb) ? tb : -1;
             b.EmitBlockVoid(); // $after_catch
             b.EmitBlockType(WasmModulePlan.ExnBlockTypeIdx); // $on_throw: () -> (ref null Object)
             b.EmitTryTableCatch(tagIdx: 0, catchLabelIdx: 0);
-            EmitRegion(b, group.TryBody!, state, enclosingCatchExnLocal);
+            EmitRegion(b, group.TryBody!, state, enclosingCatchExnLocal, isRootRegion: false, knownEntryBlock: tryEntryBlk);
             b.EmitEnd(); // end try_table
             b.EmitBr(1); // normal exit -> $after_catch
             b.EmitEnd(); // end $on_throw (stack has caught (ref null Object))
@@ -1556,7 +2160,7 @@ public sealed class WasmGcCompiler
                 b.EmitLocalSet(state.GetSpillLocal(0, WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)));
                 b.EmitI32Const(cc.HandlerStartBlock);
                 b.EmitLocalSet(state.PcLocal);
-                EmitRegion(b, cc.HandlerBody, state, enclosingCatchExnLocal: group.CatchExnLocal);
+                EmitRegion(b, cc.HandlerBody, state, enclosingCatchExnLocal: group.CatchExnLocal, isRootRegion: false, knownEntryBlock: cc.HandlerStartBlock);
                 b.EmitBr(1); // break out of `if` AND `$after_catch`
                 b.EmitEnd(); // end if
             }
@@ -1569,13 +2173,14 @@ public sealed class WasmGcCompiler
         }
         else if (group.IsTryFinallyGroup)
         {
+            int tryEntryBlk = state.OffsetToBlock.TryGetValue(group.TryBody!.StartOffset, out int tb) ? tb : -1;
             b.EmitI32Const(0);
             b.EmitLocalSet(group.FinHasExnLocal);
 
             b.EmitBlockVoid(); // $run_finally
             b.EmitBlockType(WasmModulePlan.ExnBlockTypeIdx); // $on_throw
             b.EmitTryTableCatch(tagIdx: 0, catchLabelIdx: 0);
-            EmitRegion(b, group.TryBody!, state, enclosingCatchExnLocal);
+            EmitRegion(b, group.TryBody!, state, enclosingCatchExnLocal, isRootRegion: false, knownEntryBlock: tryEntryBlk);
             b.EmitEnd(); // end try_table
             // Normal exit via leave: $pc already holds leave target
             b.EmitLocalGet(state.PcLocal);
@@ -1591,7 +2196,7 @@ public sealed class WasmGcCompiler
             // Execute finally region
             b.EmitI32Const(group.FinallyEntryBlock);
             b.EmitLocalSet(state.PcLocal);
-            EmitRegion(b, group.FinallyBody!, state, enclosingCatchExnLocal);
+            EmitRegion(b, group.FinallyBody!, state, enclosingCatchExnLocal, isRootRegion: false, knownEntryBlock: group.FinallyEntryBlock);
 
             // Endfinally completed normally (did not throw a replacement exception):
             b.EmitLocalGet(group.FinHasExnLocal);
@@ -1640,8 +2245,40 @@ public sealed class WasmGcCompiler
         CilType? constrainedType = null;
         bool terminated = false;
 
-        foreach (var ins in blk.Instructions)
+        EmitBodyInstructions(b, blk.Instructions, blk.Instructions.Count, stack, s, ref constrainedType, enclosingCatchExnLocal, SpillAndJump, dispatchDepth, exitDepth, ref terminated);
+
+        if (!terminated)
         {
+            if (blk.Id + 1 < s.Blocks.Count)
+            {
+                SpillAndJump(blk.Id + 1);
+            }
+            else
+            {
+                // Reached end of last block cleanly
+                b.EmitI32Const(-1);
+                b.EmitLocalSet(s.PcLocal);
+            }
+        }
+        return terminated;
+    }
+
+    private void EmitBodyInstructions(
+        WasmByteBuffer b,
+        List<CilInstruction> instructions,
+        int count,
+        List<WasmValType> stack,
+        MethodEmitState s,
+        ref CilType? constrainedType,
+        int enclosingCatchExnLocal,
+        Action<int> spillAndJump,
+        int dispatchDepth,
+        int exitDepth,
+        ref bool terminated)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            var ins = instructions[i];
             if (s.DebugMethod != null && _plan.DebugStepFuncIdx >= 0 && s.DebugMethod.OffsetToPoint.TryGetValue(ins.Offset, out var dbgSp))
             {
                 b.EmitI32Const(s.DebugMethod.Id);
@@ -1680,6 +2317,15 @@ public sealed class WasmGcCompiler
                 case ILOpCode.Starg_s: case ILOpCode.Starg:
                 {
                     int a = ins.IntArg;
+                    if (s.ArgTypes[a].Kind != CilTypeKind.Struct && !s.ArgCellLocals.ContainsKey(a)
+                        && i + 1 < count
+                        && TryGetLdargIndex(instructions[i + 1], out int nextA) && nextA == a
+                        && !HasDebugStep(s, instructions[i + 1]))
+                    {
+                        b.EmitLocalTee(a);
+                        i++;
+                        break;
+                    }
                     if (s.ArgTypes[a].Kind == CilTypeKind.Struct)
                     {
                         b.EmitCall(_plan.Structs[s.ArgTypes[a].Key].CloneFuncIdx);
@@ -1724,12 +2370,13 @@ public sealed class WasmGcCompiler
                         b.EmitLocalGet(s.CilLocalIdx[l]);
                         b.EmitRefCastNull(cellType);
                         b.EmitStructGet(cellType, 1);
+                        stack.Add(WasmModulePlan.ToStackValType(s.CilLocals[l]));
                     }
                     else
                     {
                         b.EmitLocalGet(s.CilLocalIdx[l]);
+                        stack.Add(s.CilLocalWasmTypes[l]);
                     }
-                    stack.Add(WasmModulePlan.ToStackValType(s.CilLocals[l]));
                     break;
                 }
 
@@ -1737,6 +2384,28 @@ public sealed class WasmGcCompiler
                 case ILOpCode.Stloc_s: case ILOpCode.Stloc:
                 {
                     int l = ins.OpCode switch { ILOpCode.Stloc_0 => 0, ILOpCode.Stloc_1 => 1, ILOpCode.Stloc_2 => 2, ILOpCode.Stloc_3 => 3, _ => ins.IntArg };
+                    if (s.CilLocals[l].Kind != CilTypeKind.Struct && !s.AddrTakenLocals.Contains(l))
+                    {
+                        var localWt = s.CilLocalWasmTypes[l];
+                        if (localWt.Kind == WasmKind.RefNull && localWt.TypeIdx != WasmModulePlan.ObjectTypeIdx
+                            && stack[^1].TypeIdx != localWt.TypeIdx)
+                        {
+                            b.EmitRefCastNull(localWt.TypeIdx);
+                            stack[^1] = localWt;
+                        }
+                        if (i + 1 < count
+                            && TryGetLdlocIndex(instructions[i + 1], out int nextL) && nextL == l
+                            && !HasDebugStep(s, instructions[i + 1]))
+                        {
+                            b.EmitLocalTee(s.CilLocalIdx[l]);
+                            stack[^1] = localWt;
+                            i++;
+                            break;
+                        }
+                        b.EmitLocalSet(s.CilLocalIdx[l]);
+                        Pop(stack, 1);
+                        break;
+                    }
                     if (s.CilLocals[l].Kind == CilTypeKind.Struct)
                     {
                         b.EmitCall(_plan.Structs[s.CilLocals[l].Key].CloneFuncIdx);
@@ -1797,7 +2466,7 @@ public sealed class WasmGcCompiler
                     b.EmitI32Const(charLen); // char count
                     b.EmitArrayNewData(WasmModulePlan.CharArrayTypeIdx, dataIdx);
                     b.EmitStructNew(WasmModulePlan.StringTypeIdx);
-                    stack.Add(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx));
+                    stack.Add(WasmValType.RefNull(WasmModulePlan.StringTypeIdx));
                     break;
                 }
 
@@ -1807,7 +2476,9 @@ public sealed class WasmGcCompiler
                     int tmp = s.GetTmpLocal(vt, false);
                     b.EmitLocalTee(tmp);
                     b.EmitLocalGet(tmp);
-                    stack.Add(vt);
+                    var tmpVt = vt.IsRef ? WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx) : vt;
+                    stack[^1] = tmpVt;
+                    stack.Add(tmpVt);
                     break;
                 }
 
@@ -1914,28 +2585,13 @@ public sealed class WasmGcCompiler
 
                 default:
                     // Handled below via helper to keep switch clean
-                    EmitExtendedInstruction(b, ins, stack, s, ref constrainedType, enclosingCatchExnLocal, SpillAndJump, dispatchDepth, exitDepth, ref terminated);
+                    EmitExtendedInstruction(b, ins, stack, s, ref constrainedType, enclosingCatchExnLocal, spillAndJump, dispatchDepth, exitDepth, ref terminated);
                     break;
             }
 
             if (ins.OpCode != ILOpCode.Constrained) constrainedType = null;
             if (terminated) break;
         }
-
-        if (!terminated)
-        {
-            if (blk.Id + 1 < s.Blocks.Count)
-            {
-                SpillAndJump(blk.Id + 1);
-            }
-            else
-            {
-                // Reached end of last block cleanly
-                b.EmitI32Const(-1);
-                b.EmitLocalSet(s.PcLocal);
-            }
-        }
-        return terminated;
     }
 
     private void EmitExtendedInstruction(
@@ -2091,72 +2747,85 @@ public sealed class WasmGcCompiler
                 b.EmitArrayNewDefault(arrInfo.RawArrayTypeIdx);
                 b.EmitStructNew(arrInfo.WrapperStructTypeIdx);
                 Pop(stack, 1);
-                stack.Add(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx));
+                stack.Add(WasmValType.RefNull(arrInfo.WrapperStructTypeIdx));
                 break;
             }
             case ILOpCode.Ldlen:
             {
-                // Generic array length: check concrete array wrapper or fall back? Wait: in WasmGC each array wrapper has field 1 = raw array.
-                // We can dispatch on array type OR resolve from stack? Wait: even simpler — store length as field 1 (immutable i32) on array wrapper,
-                // OR emit a small helper! Wait: storing length doesn't break anything, OR we check the exact array type!
-                // Wait: in WasmGC `ldlen` works on ANY T[]! Let's emit a tiny helper or switch on type_id!
-                // Actually, let's emit inline type_id check over all reachable array types (usually 1-6 types)!
-                b.EmitLocalSet(s.TmpObjA);
-                b.EmitLocalGet(s.TmpObjA);
-                b.EmitStructGet(WasmModulePlan.ObjectTypeIdx, 0);
-                b.EmitLocalSet(s.TmpI32A);
-                b.EmitBlockVal(WasmValType.I32);
-                foreach (var ai in _plan.Arrays.Values)
+                // Fast path: receiver already has refined WasmGC array wrapper type -> 2 instructions!
+                var recvType = stack[^1];
+                WasmArrayInfo? knownArr = null;
+                if (recvType.Kind == WasmKind.RefNull && recvType.TypeIdx != WasmModulePlan.ObjectTypeIdx)
                 {
-                    b.EmitLocalGet(s.TmpI32A);
-                    b.EmitI32Const(ai.TypeId);
-                    b.WriteByte(0x46);
-                    b.EmitIfVoid();
-                    b.EmitLocalGet(s.TmpObjA);
-                    b.EmitRefCastNull(ai.WrapperStructTypeIdx);
-                    b.EmitStructGet(ai.WrapperStructTypeIdx, 1);
+                    foreach (var ai in _plan.Arrays.Values)
+                    {
+                        if (ai.WrapperStructTypeIdx == recvType.TypeIdx) { knownArr = ai; break; }
+                    }
+                }
+                if (knownArr != null)
+                {
+                    b.EmitStructGet(knownArr.WrapperStructTypeIdx, 1);
                     b.EmitArrayLen();
-                    b.EmitBr(1);
+                }
+                else
+                {
+                    b.EmitLocalSet(s.TmpObjA);
+                    b.EmitLocalGet(s.TmpObjA);
+                    b.EmitStructGet(WasmModulePlan.ObjectTypeIdx, 0);
+                    b.EmitLocalSet(s.TmpI32A);
+                    b.EmitBlockVal(WasmValType.I32);
+                    foreach (var ai in _plan.Arrays.Values)
+                    {
+                        b.EmitLocalGet(s.TmpI32A);
+                        b.EmitI32Const(ai.TypeId);
+                        b.WriteByte(0x46);
+                        b.EmitIfVoid();
+                        b.EmitLocalGet(s.TmpObjA);
+                        b.EmitRefCastNull(ai.WrapperStructTypeIdx);
+                        b.EmitStructGet(ai.WrapperStructTypeIdx, 1);
+                        b.EmitArrayLen();
+                        b.EmitBr(1);
+                        b.EmitEnd();
+                    }
+                    b.EmitUnreachable();
                     b.EmitEnd();
                 }
-                b.EmitUnreachable();
-                b.EmitEnd();
                 Pop(stack, 1);
                 stack.Add(WasmValType.I32);
                 break;
             }
 
-            case ILOpCode.Ldelem_i1: EmitLdelem(b, CilType.SByte, s); Pop(stack, 2); stack.Add(WasmValType.I32); break;
-            case ILOpCode.Ldelem_u1: EmitLdelem(b, CilType.Byte, s); Pop(stack, 2); stack.Add(WasmValType.I32); break;
-            case ILOpCode.Ldelem_i2: EmitLdelem(b, CilType.Int16, s); Pop(stack, 2); stack.Add(WasmValType.I32); break;
-            case ILOpCode.Ldelem_u2: EmitLdelem(b, CilType.UInt16, s); Pop(stack, 2); stack.Add(WasmValType.I32); break;
+            case ILOpCode.Ldelem_i1: EmitLdelem(b, CilType.SByte, s, stack[^2].TypeIdx); Pop(stack, 2); stack.Add(WasmValType.I32); break;
+            case ILOpCode.Ldelem_u1: EmitLdelem(b, CilType.Byte, s, stack[^2].TypeIdx); Pop(stack, 2); stack.Add(WasmValType.I32); break;
+            case ILOpCode.Ldelem_i2: EmitLdelem(b, CilType.Int16, s, stack[^2].TypeIdx); Pop(stack, 2); stack.Add(WasmValType.I32); break;
+            case ILOpCode.Ldelem_u2: EmitLdelem(b, CilType.UInt16, s, stack[^2].TypeIdx); Pop(stack, 2); stack.Add(WasmValType.I32); break;
             case ILOpCode.Ldelem_i4: case ILOpCode.Ldelem_u4: case ILOpCode.Ldelem_i:
-                EmitLdelem(b, CilType.Int32, s); Pop(stack, 2); stack.Add(WasmValType.I32); break;
-            case ILOpCode.Ldelem_i8: EmitLdelem(b, CilType.Int64, s); Pop(stack, 2); stack.Add(WasmValType.I64); break;
-            case ILOpCode.Ldelem_r4: EmitLdelem(b, CilType.Single, s); Pop(stack, 2); stack.Add(WasmValType.F32); break;
-            case ILOpCode.Ldelem_r8: EmitLdelem(b, CilType.Double, s); Pop(stack, 2); stack.Add(WasmValType.F64); break;
+                EmitLdelem(b, CilType.Int32, s, stack[^2].TypeIdx); Pop(stack, 2); stack.Add(WasmValType.I32); break;
+            case ILOpCode.Ldelem_i8: EmitLdelem(b, CilType.Int64, s, stack[^2].TypeIdx); Pop(stack, 2); stack.Add(WasmValType.I64); break;
+            case ILOpCode.Ldelem_r4: EmitLdelem(b, CilType.Single, s, stack[^2].TypeIdx); Pop(stack, 2); stack.Add(WasmValType.F32); break;
+            case ILOpCode.Ldelem_r8: EmitLdelem(b, CilType.Double, s, stack[^2].TypeIdx); Pop(stack, 2); stack.Add(WasmValType.F64); break;
             case ILOpCode.Ldelem_ref:
                 EmitLdelemRefDynamic(b, s); Pop(stack, 2); stack.Add(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)); break;
             case ILOpCode.Ldelem:
             {
                 var et = _plan.Asm.ResolveEntityType(ins.Token, s.GenCtx);
-                EmitLdelem(b, et, s);
+                EmitLdelem(b, et, s, stack[^2].TypeIdx);
                 Pop(stack, 2);
                 stack.Add(WasmModulePlan.ToStackValType(et));
                 break;
             }
 
-            case ILOpCode.Stelem_i1: EmitStelem(b, CilType.Byte, s); Pop(stack, 3); break;
-            case ILOpCode.Stelem_i2: EmitStelem(b, CilType.Int16, s); Pop(stack, 3); break;
-            case ILOpCode.Stelem_i4: case ILOpCode.Stelem_i: EmitStelem(b, CilType.Int32, s); Pop(stack, 3); break;
-            case ILOpCode.Stelem_i8: EmitStelem(b, CilType.Int64, s); Pop(stack, 3); break;
-            case ILOpCode.Stelem_r4: EmitStelem(b, CilType.Single, s); Pop(stack, 3); break;
-            case ILOpCode.Stelem_r8: EmitStelem(b, CilType.Double, s); Pop(stack, 3); break;
+            case ILOpCode.Stelem_i1: EmitStelem(b, CilType.Byte, s, stack[^3].TypeIdx); Pop(stack, 3); break;
+            case ILOpCode.Stelem_i2: EmitStelem(b, CilType.Int16, s, stack[^3].TypeIdx); Pop(stack, 3); break;
+            case ILOpCode.Stelem_i4: case ILOpCode.Stelem_i: EmitStelem(b, CilType.Int32, s, stack[^3].TypeIdx); Pop(stack, 3); break;
+            case ILOpCode.Stelem_i8: EmitStelem(b, CilType.Int64, s, stack[^3].TypeIdx); Pop(stack, 3); break;
+            case ILOpCode.Stelem_r4: EmitStelem(b, CilType.Single, s, stack[^3].TypeIdx); Pop(stack, 3); break;
+            case ILOpCode.Stelem_r8: EmitStelem(b, CilType.Double, s, stack[^3].TypeIdx); Pop(stack, 3); break;
             case ILOpCode.Stelem_ref: EmitStelemRefDynamic(b, s); Pop(stack, 3); break;
             case ILOpCode.Stelem:
             {
                 var et = _plan.Asm.ResolveEntityType(ins.Token, s.GenCtx);
-                EmitStelem(b, et, s);
+                EmitStelem(b, et, s, stack[^3].TypeIdx);
                 Pop(stack, 3);
                 break;
             }
@@ -2225,7 +2894,11 @@ public sealed class WasmGcCompiler
             {
                 var t = _plan.Asm.ResolveEntityType(ins.Token, s.GenCtx);
                 int wt = _plan.GetWasmConcreteTypeIdx(t);
-                if (wt != WasmModulePlan.ObjectTypeIdx) b.EmitRefCastNull(wt);
+                if (wt != WasmModulePlan.ObjectTypeIdx && stack[^1].TypeIdx != wt)
+                {
+                    b.EmitRefCastNull(wt);
+                    stack[^1] = WasmValType.RefNull(wt);
+                }
                 break;
             }
 
@@ -2236,12 +2909,13 @@ public sealed class WasmGcCompiler
                 var (decl, _, fname) = _plan.Asm.ResolveField(ins.Token, s.GenCtx);
                 var st = _plan.Structs[decl.Key];
                 var fl = st.AllFields.First(f => f.Name == fname);
-                b.EmitRefCastNull(st.WasmTypeIdx);
+                if (stack[^1].TypeIdx != st.WasmTypeIdx)
+                    b.EmitRefCastNull(st.WasmTypeIdx);
                 EmitStructGetField(b, st.WasmTypeIdx, fl);
                 Pop(stack, 1);
                 stack.Add(ins.OpCode == ILOpCode.Ldflda
                     ? WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)
-                    : WasmModulePlan.ToStackValType(fl.FieldType));
+                    : (fl.StorageType.Kind is WasmKind.I8 or WasmKind.I16 ? WasmValType.I32 : fl.StorageType));
                 break;
             }
             case ILOpCode.Stfld:
@@ -2254,8 +2928,11 @@ public sealed class WasmGcCompiler
                     b.EmitCall(_plan.Structs[fl.FieldType.Key].CloneFuncIdx);
                 int valTmp = s.GetTmpLocal(valWt, false);
                 b.EmitLocalSet(valTmp);
-                b.EmitRefCastNull(st.WasmTypeIdx);
+                if (stack[^2].TypeIdx != st.WasmTypeIdx)
+                    b.EmitRefCastNull(st.WasmTypeIdx);
                 b.EmitLocalGet(valTmp);
+                if (fl.StorageType.Kind == WasmKind.RefNull && fl.StorageType.TypeIdx != WasmModulePlan.ObjectTypeIdx)
+                    b.EmitRefCastNull(fl.StorageType.TypeIdx);
                 b.EmitStructSet(st.WasmTypeIdx, fl.WasmFieldIndex);
                 Pop(stack, 2);
                 break;
@@ -2345,7 +3022,7 @@ public sealed class WasmGcCompiler
                         if (f.FieldType.Kind == CilTypeKind.Struct)
                             b.EmitCall(_plan.Structs[f.FieldType.Key].NewDefaultFuncIdx);
                         else
-                            EmitDefaultInitConst(b, WasmModulePlan.ToStackValType(f.FieldType));
+                            EmitDefaultInitConst(b, f.StorageType.Kind is WasmKind.I8 or WasmKind.I16 ? WasmValType.I32 : f.StorageType);
                     }
                     b.EmitStructNew(st.WasmTypeIdx);
                 }
@@ -2679,14 +3356,16 @@ public sealed class WasmGcCompiler
                     b.EmitCall(_plan.StringFromCharsFuncIdx);
                     Pop(stack, 3); stack.Add(WasmValType.RefNull(WasmModulePlan.ObjectTypeIdx)); return;
                 case "get_Length":
-                    b.EmitRefCastNull(WasmModulePlan.StringTypeIdx);
+                    if (stack[^1].TypeIdx != WasmModulePlan.StringTypeIdx)
+                        b.EmitRefCastNull(WasmModulePlan.StringTypeIdx);
                     b.EmitStructGet(WasmModulePlan.StringTypeIdx, 1);
                     b.EmitArrayLen();
                     Pop(stack, 1); stack.Add(WasmValType.I32); return;
                 case "get_Chars":
                 case "get_Item":
                     b.EmitLocalSet(s.TmpI32A);
-                    b.EmitRefCastNull(WasmModulePlan.StringTypeIdx);
+                    if (stack[^2].TypeIdx != WasmModulePlan.StringTypeIdx)
+                        b.EmitRefCastNull(WasmModulePlan.StringTypeIdx);
                     b.EmitStructGet(WasmModulePlan.StringTypeIdx, 1);
                     b.EmitLocalGet(s.TmpI32A);
                     b.EmitArrayGetU(WasmModulePlan.CharArrayTypeIdx);
@@ -2701,21 +3380,38 @@ public sealed class WasmGcCompiler
         }
         if (target.DeclaringType.FullName == "System.Array" && target.MethodName == "get_Length")
         {
-            b.EmitLocalSet(s.TmpObjA);
-            b.EmitLocalGet(s.TmpObjA);
-            b.EmitStructGet(WasmModulePlan.ObjectTypeIdx, 0);
-            b.EmitLocalSet(s.TmpI32A);
-            b.EmitBlockVal(WasmValType.I32);
-            foreach (var ai in _plan.Arrays.Values)
+            var recvType = stack[^1];
+            WasmArrayInfo? knownArr = null;
+            if (recvType.Kind == WasmKind.RefNull && recvType.TypeIdx != WasmModulePlan.ObjectTypeIdx)
             {
-                b.EmitLocalGet(s.TmpI32A); b.EmitI32Const(ai.TypeId); b.WriteByte(0x46);
-                b.EmitIfVoid();
-                b.EmitLocalGet(s.TmpObjA); b.EmitRefCastNull(ai.WrapperStructTypeIdx); b.EmitStructGet(ai.WrapperStructTypeIdx, 1); b.EmitArrayLen();
-                b.EmitBr(1);
+                foreach (var ai in _plan.Arrays.Values)
+                {
+                    if (ai.WrapperStructTypeIdx == recvType.TypeIdx) { knownArr = ai; break; }
+                }
+            }
+            if (knownArr != null)
+            {
+                b.EmitStructGet(knownArr.WrapperStructTypeIdx, 1);
+                b.EmitArrayLen();
+            }
+            else
+            {
+                b.EmitLocalSet(s.TmpObjA);
+                b.EmitLocalGet(s.TmpObjA);
+                b.EmitStructGet(WasmModulePlan.ObjectTypeIdx, 0);
+                b.EmitLocalSet(s.TmpI32A);
+                b.EmitBlockVal(WasmValType.I32);
+                foreach (var ai in _plan.Arrays.Values)
+                {
+                    b.EmitLocalGet(s.TmpI32A); b.EmitI32Const(ai.TypeId); b.WriteByte(0x46);
+                    b.EmitIfVoid();
+                    b.EmitLocalGet(s.TmpObjA); b.EmitRefCastNull(ai.WrapperStructTypeIdx); b.EmitStructGet(ai.WrapperStructTypeIdx, 1); b.EmitArrayLen();
+                    b.EmitBr(1);
+                    b.EmitEnd();
+                }
+                b.EmitUnreachable();
                 b.EmitEnd();
             }
-            b.EmitUnreachable();
-            b.EmitEnd();
             Pop(stack, 1); stack.Add(WasmValType.I32); return;
         }
         if (target.DeclaringType.Kind == CilTypeKind.Delegate && target.MethodName == "Invoke")
@@ -2731,11 +3427,12 @@ public sealed class WasmGcCompiler
         throw new NotSupportedException($"Unhandled intrinsic {target}");
     }
 
-    private void EmitLdelem(WasmByteBuffer b, CilType et, MethodEmitState s)
+    private void EmitLdelem(WasmByteBuffer b, CilType et, MethodEmitState s, int receiverTypeIdx)
     {
         var ai = _plan.GetArrayInfo(et);
         b.EmitLocalSet(s.TmpI32A); // index
-        b.EmitRefCastNull(ai.WrapperStructTypeIdx);
+        if (receiverTypeIdx != ai.WrapperStructTypeIdx)
+            b.EmitRefCastNull(ai.WrapperStructTypeIdx);
         b.EmitStructGet(ai.WrapperStructTypeIdx, 1);
         b.EmitLocalGet(s.TmpI32A);
         if (ai.StorageType.Kind is WasmKind.I8 or WasmKind.I16)
@@ -2749,7 +3446,7 @@ public sealed class WasmGcCompiler
         }
     }
 
-    private void EmitStelem(WasmByteBuffer b, CilType et, MethodEmitState s)
+    private void EmitStelem(WasmByteBuffer b, CilType et, MethodEmitState s, int receiverTypeIdx)
     {
         var ai = _plan.GetArrayInfo(et);
         var valWt = WasmModulePlan.ToStackValType(et);
@@ -2757,7 +3454,8 @@ public sealed class WasmGcCompiler
         int valTmp = s.GetTmpLocal(valWt, false);
         b.EmitLocalSet(valTmp);
         b.EmitLocalSet(s.TmpI32B); // index (TmpI32B so it never collides with TmpI32A when valWt is I32!)
-        b.EmitRefCastNull(ai.WrapperStructTypeIdx);
+        if (receiverTypeIdx != ai.WrapperStructTypeIdx)
+            b.EmitRefCastNull(ai.WrapperStructTypeIdx);
         b.EmitStructGet(ai.WrapperStructTypeIdx, 1);
         b.EmitLocalGet(s.TmpI32B);
         b.EmitLocalGet(valTmp);
@@ -2897,19 +3595,32 @@ public sealed class WasmGcCompiler
             (WasmKind.I64, CompareKind.GeS) => 0x59, (WasmKind.I64, CompareKind.GeU) => 0x5A,
 
             (WasmKind.F32, CompareKind.Eq) => 0x5B, (WasmKind.F32, CompareKind.Ne) => 0x5C,
-            (WasmKind.F32, CompareKind.LtS or CompareKind.LtU) => 0x5D,
-            (WasmKind.F32, CompareKind.GtS or CompareKind.GtU) => 0x5E,
-            (WasmKind.F32, CompareKind.LeS or CompareKind.LeU) => 0x5F,
-            (WasmKind.F32, CompareKind.GeS or CompareKind.GeU) => 0x60,
+            (WasmKind.F32, CompareKind.LtS) => 0x5D,
+            (WasmKind.F32, CompareKind.GtS) => 0x5E,
+            (WasmKind.F32, CompareKind.LeS) => 0x5F,
+            (WasmKind.F32, CompareKind.GeS) => 0x60,
+            (WasmKind.F32, CompareKind.LtU) => 0x60, // !(a >= b) -> emit ge + eqz below
+            (WasmKind.F32, CompareKind.GtU) => 0x5F, // !(a <= b) -> emit le + eqz below
+            (WasmKind.F32, CompareKind.LeU) => 0x5E, // !(a > b)  -> emit gt + eqz below
+            (WasmKind.F32, CompareKind.GeU) => 0x5D, // !(a < b)  -> emit lt + eqz below
 
             (WasmKind.F64, CompareKind.Eq) => 0x61, (WasmKind.F64, CompareKind.Ne) => 0x62,
-            (WasmKind.F64, CompareKind.LtS or CompareKind.LtU) => 0x63,
-            (WasmKind.F64, CompareKind.GtS or CompareKind.GtU) => 0x64,
-            (WasmKind.F64, CompareKind.LeS or CompareKind.LeU) => 0x65,
-            (WasmKind.F64, CompareKind.GeS or CompareKind.GeU) => 0x66,
+            (WasmKind.F64, CompareKind.LtS) => 0x63,
+            (WasmKind.F64, CompareKind.GtS) => 0x64,
+            (WasmKind.F64, CompareKind.LeS) => 0x65,
+            (WasmKind.F64, CompareKind.GeS) => 0x66,
+            (WasmKind.F64, CompareKind.LtU) => 0x66, // !(a >= b)
+            (WasmKind.F64, CompareKind.GtU) => 0x65, // !(a <= b)
+            (WasmKind.F64, CompareKind.LeU) => 0x64, // !(a > b)
+            (WasmKind.F64, CompareKind.GeU) => 0x63, // !(a < b)
             _ => throw new NotSupportedException($"Compare {ck} on {vt}")
         };
         b.WriteByte(op);
+        if (vt.Kind is WasmKind.F32 or WasmKind.F64
+            && ck is CompareKind.LtU or CompareKind.GtU or CompareKind.LeU or CompareKind.GeU)
+        {
+            b.WriteByte(0x45); // i32.eqz for IEEE-754 unordered comparison
+        }
     }
 
     private static bool IsBranchOrLeave(ILOpCode op) => op is

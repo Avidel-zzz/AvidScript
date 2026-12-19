@@ -342,6 +342,23 @@ public sealed unsafe class MockUeRunner
                 vals[0].I32 = 1;
                 break;
             }
+            case 24: // actor_has_authority(h) -> 1 (mock standalone authority)
+                vals[0].I32 = 1;
+                break;
+            case 25: // world_net_mode(w) -> 0 (Standalone)
+                vals[0].I32 = 0;
+                break;
+            case 26: // world_get_time_seconds(w) -> f64
+                vals[0].F64 = 1.0;
+                break;
+            case 27: // actor_set_replicates / actor_set_mesh_color -> 1
+                vals[0].I32 = 1;
+                break;
+            case 28: // actor_attach_static_mesh / world_find_actor_by_class -> 0L
+                vals[0].I64 = 0;
+                break;
+            case 29: // void debug draws
+                break;
             default:
                 vals[0].I32 = 0;
                 break;
@@ -456,6 +473,16 @@ public sealed unsafe class MockUeRunner
             Bind("actor_get_loc_z", new[] { WASM_I64 }, new[] { WASM_F64 }, 21);
             Bind("actor_set_loc_xyz", new[] { WASM_I64, WASM_F64, WASM_F64, WASM_F64 }, new[] { WASM_I32 }, 22);
             Bind("actor_add_offset_xyz", new[] { WASM_I64, WASM_F64, WASM_F64, WASM_F64 }, new[] { WASM_I32 }, 23);
+            Bind("actor_has_authority", new[] { WASM_I64 }, new[] { WASM_I32 }, 24);
+            Bind("world_net_mode", new[] { WASM_I64 }, new[] { WASM_I32 }, 25);
+            Bind("world_get_time_seconds", new[] { WASM_I64 }, new[] { WASM_F64 }, 26);
+            Bind("actor_set_replicates", new[] { WASM_I64, WASM_I32, WASM_I32 }, new[] { WASM_I32 }, 27);
+            Bind("actor_set_mesh_color", new[] { WASM_I64, WASM_F32, WASM_F32, WASM_F32, WASM_F32 }, new[] { WASM_I32 }, 27);
+            Bind("actor_attach_static_mesh", new[] { WASM_I64, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32 }, new[] { WASM_I64 }, 28);
+            Bind("world_find_actor_by_class", new[] { WASM_I64, WASM_I32, WASM_I32 }, new[] { WASM_I64 }, 28);
+            Bind("world_draw_debug_line", new[] { WASM_I64, WASM_I32, WASM_F32, WASM_F32 }, Array.Empty<byte>(), 29);
+            Bind("world_draw_debug_sphere", new[] { WASM_I64, WASM_I32, WASM_F32, WASM_F32, WASM_F32 }, Array.Empty<byte>(), 29);
+            Bind("world_draw_debug_cylinder", new[] { WASM_I64, WASM_I32, WASM_F32, WASM_F32, WASM_F32 }, Array.Empty<byte>(), 29);
 
             ThrowIfErr(wasmtime_linker_instantiate(linker, ctx, module, out var instance, out var instTrap), "instantiate");
             ThrowIfTrap(instTrap, "instantiate");

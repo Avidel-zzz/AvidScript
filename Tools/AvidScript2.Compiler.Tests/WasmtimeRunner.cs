@@ -49,7 +49,11 @@ public sealed unsafe class WasmtimeV45Instance : IDisposable
     [DllImport("wasmtime")] private static extern void wasmtime_config_wasm_exceptions_set(IntPtr cfg, [MarshalAs(UnmanagedType.I1)] bool enable);
     [DllImport("wasmtime")] private static extern void wasmtime_config_wasm_function_references_set(IntPtr cfg, [MarshalAs(UnmanagedType.I1)] bool enable);
     [DllImport("wasmtime")] private static extern void wasmtime_config_wasm_tail_call_set(IntPtr cfg, [MarshalAs(UnmanagedType.I1)] bool enable);
+    [DllImport("wasmtime")] private static extern void wasmtime_config_epoch_interruption_set(IntPtr cfg, [MarshalAs(UnmanagedType.I1)] bool enable);
     [DllImport("wasmtime")] private static extern void wasmtime_config_strategy_set(IntPtr cfg, byte strategy);
+    [DllImport("wasmtime")] private static extern void wasmtime_config_cranelift_opt_level_set(IntPtr cfg, byte level);
+    [DllImport("wasmtime")] private static extern void avidscript_wasmtime_config_compiler_inlining_set(IntPtr cfg, byte mode);
+    [DllImport("wasmtime")] private static extern void wasmtime_context_set_epoch_deadline(IntPtr ctx, ulong ticks);
     [DllImport("wasmtime")] private static extern IntPtr wasm_engine_new_with_config(IntPtr cfg);
     [DllImport("wasmtime")] private static extern void wasm_engine_delete(IntPtr engine);
     [DllImport("wasmtime")] private static extern IntPtr wasmtime_store_new(IntPtr engine, IntPtr data, IntPtr finalizer);
@@ -72,20 +76,31 @@ public sealed unsafe class WasmtimeV45Instance : IDisposable
     private IntPtr _module;
     private WasmtimeInstance _instance;
 
-    public WasmtimeV45Instance(byte[] wasmBytes, bool useWinch = false)
+    public WasmtimeV45Instance(byte[] wasmBytes, bool useWinch = false, bool enableEpoch = false, bool optimizeForSpeed = true, bool enableInlining = false)
     {
         IntPtr cfg = wasm_config_new();
         wasmtime_config_wasm_gc_set(cfg, true);
         wasmtime_config_wasm_exceptions_set(cfg, true);
         wasmtime_config_wasm_function_references_set(cfg, true);
         wasmtime_config_wasm_tail_call_set(cfg, true);
-        if (useWinch) wasmtime_config_strategy_set(cfg, 2); // WASMTIME_STRATEGY_WINCH = 2
+        wasmtime_config_epoch_interruption_set(cfg, enableEpoch);
+        if (useWinch)
+        {
+            wasmtime_config_strategy_set(cfg, 2); // WASMTIME_STRATEGY_WINCH = 2
+        }
+        else
+        {
+            wasmtime_config_strategy_set(cfg, 1); // WASMTIME_STRATEGY_CRANELIFT = 1
+            wasmtime_config_cranelift_opt_level_set(cfg, (byte)(optimizeForSpeed ? 1 : 0));
+            if (enableInlining) avidscript_wasmtime_config_compiler_inlining_set(cfg, 1);
+        }
 
         _engine = wasm_engine_new_with_config(cfg);
         if (_engine == IntPtr.Zero) throw new InvalidOperationException("wasm_engine_new_with_config failed");
 
         _store = wasmtime_store_new(_engine, IntPtr.Zero, IntPtr.Zero);
         _ctx = wasmtime_store_context(_store);
+        if (enableEpoch) wasmtime_context_set_epoch_deadline(_ctx, 1_000_000);
 
         fixed (byte* ptr = wasmBytes)
         {

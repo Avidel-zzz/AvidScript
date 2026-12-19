@@ -146,18 +146,18 @@ public sealed class WasmModulePlan
         AddRecType(b => { b.WriteByte(0x50); b.WriteByte(0x00); b.WriteByte(0x5F); b.WriteUleb32(1); b.WriteByte(0x7F); b.WriteByte(0x00); });
         // 1: CharArray = (array (mut i16))
         AddRecType(b => { b.WriteByte(0x5E); b.WriteByte(0x77); b.WriteByte(0x01); });
-        // 2: String = (sub 0 (struct (field i32) (field (ref 1))))
+        // 2: String = (sub final 0 (struct (field i32) (field (ref 1))))
         AddRecType(b =>
         {
-            b.WriteByte(0x50); b.WriteByte(0x01); b.WriteUleb32(ObjectTypeIdx);
+            b.WriteByte(0x4F); b.WriteByte(0x01); b.WriteUleb32(ObjectTypeIdx);
             b.WriteByte(0x5F); b.WriteUleb32(2);
             b.WriteByte(0x7F); b.WriteByte(0x00);
             WasmValType.Ref(CharArrayTypeIdx).WriteTo(b); b.WriteByte(0x00);
         });
-        // 3: Delegate = (sub 0 (struct (field i32) (field (mut (ref null 0))) (field (mut i32)) (field (mut (ref null 3)))))
+        // 3: Delegate = (sub final 0 (struct (field i32) (field (mut (ref null 0))) (field (mut i32)) (field (mut (ref null 3)))))
         AddRecType(b =>
         {
-            b.WriteByte(0x50); b.WriteByte(0x01); b.WriteUleb32(ObjectTypeIdx);
+            b.WriteByte(0x4F); b.WriteByte(0x01); b.WriteUleb32(ObjectTypeIdx);
             b.WriteByte(0x5F); b.WriteUleb32(4);
             b.WriteByte(0x7F); b.WriteByte(0x00);
             WasmValType.RefNull(ObjectTypeIdx).WriteTo(b); b.WriteByte(0x01);
@@ -197,7 +197,7 @@ public sealed class WasmModulePlan
     {
         AddRecType(b =>
         {
-            b.WriteByte(0x50); b.WriteByte(0x01); b.WriteUleb32(ObjectTypeIdx);
+            b.WriteByte(0x4F); b.WriteByte(0x01); b.WriteUleb32(ObjectTypeIdx);
             b.WriteByte(0x5F); b.WriteUleb32(2);
             b.WriteByte(0x7F); b.WriteByte(0x00);
             fieldType.WriteTo(b); b.WriteByte(mutable ? (byte)0x01 : (byte)0x00);
@@ -288,6 +288,20 @@ public sealed class WasmModulePlan
             var fd = Asm.Md.GetFieldDefinition(fh);
             if ((fd.Attributes & FieldAttributes.Static) != 0) continue;
             var fType = Asm.DecodeFieldType(fh, ctx);
+            WasmValType storage;
+            if (fType.Kind == CilTypeKind.String)
+            {
+                storage = WasmValType.RefNull(StringTypeIdx);
+            }
+            else if (fType.Kind == CilTypeKind.Array && fType.ElementType != null
+                && (fType.ElementType.IsPrimitiveScalar || fType.ElementType.Kind == CilTypeKind.String))
+            {
+                storage = WasmValType.RefNull(EnsureArrayType(fType.ElementType).WrapperStructTypeIdx);
+            }
+            else
+            {
+                storage = ToFieldStorageType(fType);
+            }
             int wasmFieldIdx = 1 + allFields.Count;
             allFields.Add(new WasmFieldLayout(
                 Name: Asm.Md.GetString(fd.Name),
@@ -295,13 +309,14 @@ public sealed class WasmModulePlan
                 DeclaringType: type,
                 FieldType: fType,
                 WasmFieldIndex: wasmFieldIdx,
-                StorageType: ToFieldStorageType(fType)));
+                StorageType: storage));
         }
 
         int typeId = _nextTypeId++;
+        bool isFinal = type.Kind == CilTypeKind.Struct || (td.Attributes & TypeAttributes.Sealed) != 0;
         int wasmTypeIdx = AddRecType(b =>
         {
-            b.WriteByte(0x50); // non-final sub
+            b.WriteByte(isFinal ? (byte)0x4F : (byte)0x50); // final sub for structs & sealed classes
             b.WriteByte(0x01);
             b.WriteUleb32(baseWasmIdx);
             b.WriteByte(0x5F); // struct
@@ -360,10 +375,10 @@ public sealed class WasmModulePlan
         });
         int wrapperIdx = AddRecType(b =>
         {
-            b.WriteByte(0x50); b.WriteByte(0x01); b.WriteUleb32(ObjectTypeIdx);
+            b.WriteByte(0x4F); b.WriteByte(0x01); b.WriteUleb32(ObjectTypeIdx); // sub final Object
             b.WriteByte(0x5F); b.WriteUleb32(2);
             b.WriteByte(0x7F); b.WriteByte(0x00);
-            WasmValType.RefNull(rawArrIdx).WriteTo(b); b.WriteByte(0x01);
+            WasmValType.RefNull(rawArrIdx).WriteTo(b); b.WriteByte(0x00); // immutable raw array ref
         });
         var info = new WasmArrayInfo
         {

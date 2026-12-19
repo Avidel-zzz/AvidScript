@@ -1,0 +1,225 @@
+{
+  "name": "avidscript-ue",
+  "displayName": "AvidScript 2.2 for Unreal Engine",
+  "description": "Official VS Code extension for AvidScript 2.2 (C# 12 -> WasmGC) in Unreal Engine 5.8: offline Roslyn & AVID001-006 diagnostics, WasmGC DAP debugging, live UE Editor hot reload, reflection stub generation, and AI-Native MCP configuration.",
+  "version": "2.2.0",
+  "publisher": "avidscript",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Debuggers",
+    "Linters",
+    "Programming Languages",
+    "Other"
+  ],
+  "keywords": [
+    "avidscript",
+    "unreal-engine",
+    "ue5",
+    "csharp",
+    "wasm",
+    "wasmgc",
+    "dap",
+    "mcp",
+    "hot-reload"
+  ],
+  "icon": "media/icon.png",
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:csharp",
+    "workspaceContains:**/AvidScript.Gameplay.csproj",
+    "workspaceContains:**/Plugins/AvidScript/AvidScript.uplugin",
+    "onCommand:avidscript.checkOffline",
+    "onCommand:avidscript.hotReloadUe",
+    "onCommand:avidscript.generateStubs",
+    "onCommand:avidscript.inspectRuntime",
+    "onCommand:avidscript.writeMcpConfig",
+    "onDebugInitialConfigurations",
+    "onDebugResolve:avidscript"
+  ],
+  "contributes": {
+    "breakpoints": [
+      {
+        "language": "csharp"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "avidscript",
+        "label": "AvidScript 2.2 WasmGC Debugger",
+        "languages": [
+          "csharp"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "file"
+            ],
+            "properties": {
+              "file": {
+                "type": "string",
+                "description": "Path to the C# gameplay script (.cs) to compile with Portable PDB debug hooks and run in Wasmtime WasmGC.",
+                "default": "${file}"
+              },
+              "export": {
+                "type": "string",
+                "description": "Name of the [AvidExport] Wasm function to invoke as the debug entry point.",
+                "default": "main"
+              },
+              "source": {
+                "type": "string",
+                "description": "Optional inline C# source string overriding reading 'file' from disk."
+              },
+              "compilerDllPath": {
+                "type": "string",
+                "description": "Optional path override to AvidScript2.Compiler.dll for this launch session."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "avidscript",
+            "request": "launch",
+            "name": "AvidScript 2.2: Debug Active C# Script",
+            "file": "${file}",
+            "export": "main"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "AvidScript 2.2: Launch WasmGC Debug Session",
+            "description": "Compile and debug a C# script in AvidScript 2.2 Wasmtime WasmGC over stdio DAP.",
+            "body": {
+              "type": "avidscript",
+              "request": "launch",
+              "name": "${1:AvidScript 2.2: Debug Script}",
+              "file": "${2:${file}}",
+              "export": "${3:main}"
+            }
+          }
+        ]
+      }
+    ],
+    "commands": [
+      {
+        "command": "avidscript.checkOffline",
+        "title": "Check Offline (C# -> WasmGC)",
+        "category": "AvidScript"
+      },
+      {
+        "command": "avidscript.hotReloadUe",
+        "title": "Hot Reload in Unreal Editor",
+        "category": "AvidScript"
+      },
+      {
+        "command": "avidscript.generateStubs",
+        "title": "Generate UE C# Reflection Stubs",
+        "category": "AvidScript"
+      },
+      {
+        "command": "avidscript.inspectRuntime",
+        "title": "Inspect Live UE Runtime",
+        "category": "AvidScript"
+      },
+      {
+        "command": "avidscript.writeMcpConfig",
+        "title": "Write AI MCP Config (.vscode/mcp.json)",
+        "category": "AvidScript"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "when": "editorLangId == csharp",
+          "command": "avidscript.checkOffline",
+          "group": "avidscript@1"
+        },
+        {
+          "when": "editorLangId == csharp",
+          "command": "avidscript.hotReloadUe",
+          "group": "avidscript@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AvidScript 2.2",
+      "properties": {
+        "avidscript.compilerDllPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to AvidScript2.Compiler.dll. When empty, auto-discovers Plugins/AvidScript/Tools/AvidScript2.Compiler/bin/Release/net8.0/AvidScript2.Compiler.dll or Tools/AvidScript2.Compiler/bin/Release/net8.0/AvidScript2.Compiler.dll."
+        },
+        "avidscript.ueBridgeUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:19847",
+          "description": "Loopback base URL of the live Unreal Engine 5.8 Editor AvidScript HTTP Bridge (/avidscript/health and /avidscript/tool)."
+        },
+        "avidscript.autoCheckOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically run offline AvidScript2.Compiler.dll check and update Problems squiggles when saving gameplay .cs files."
+        },
+        "avidscript.dotnetPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the dotnet host executable. When empty, prefers %USERPROFILE%/.dotnet/dotnet.exe on Windows if present, otherwise 'dotnet' on PATH."
+        },
+        "avidscript.moduleId": {
+          "type": "string",
+          "default": "DefaultWorkspace",
+          "description": "Target AvidScript module identifier sent to Unreal Editor during hot reload."
+        },
+        "avidscript.stubTypes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "Actor",
+            "SceneComponent",
+            "Pawn",
+            "Character"
+          ],
+          "description": "Default Unreal Engine class names requested when running 'AvidScript: Generate UE C# Reflection Stubs'."
+        },
+        "avidscript.stubOutputPath": {
+          "type": "string",
+          "default": "Generated/UnrealEngine.g.cs",
+          "description": "Workspace-relative path where generated UE C# reflection stubs are written."
+        },
+        "avidscript.statusPollIntervalMs": {
+          "type": "integer",
+          "default": 10000,
+          "minimum": 0,
+          "description": "Interval in milliseconds to poll the UE Editor HTTP Bridge health endpoint for the status bar indicator. Set to 0 to disable periodic polling."
+        }
+      }
+    },
+    "problemMatchers": [
+      {
+        "name": "avidscript",
+        "owner": "avidscript",
+        "fileLocation": [
+          "autoDetect",
+          "${workspaceFolder}"
+        ],
+        "pattern": {
+          "regexp": "^(.+?)\\((\\d+),(\\d+)\\):\\s+(error|warning|info)\\s+((?:CS|AVID)\\d+):\\s+(.+)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "severity": 4,
+          "code": 5,
+          "message": 6
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "test": "node ./test-extension.mjs",
+    "package": "pwsh -NoProfile -File ./package-vsix.ps1"
+  }
+}

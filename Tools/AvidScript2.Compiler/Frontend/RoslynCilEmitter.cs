@@ -24,7 +24,8 @@ public sealed record DynamicUePropertyMetadata(
     [property: JsonPropertyName("blueprint_read_write")] bool BlueprintReadWrite,
     [property: JsonPropertyName("blueprint_read_only")] bool BlueprintReadOnly,
     [property: JsonPropertyName("category")] string Category,
-    [property: JsonPropertyName("replicated_using")] string? ReplicatedUsing);
+    [property: JsonPropertyName("replicated_using")] string? ReplicatedUsing,
+    [property: JsonPropertyName("replicated")] bool Replicated = false);
 
 public sealed record DynamicUeParameterMetadata(
     [property: JsonPropertyName("name")] string Name,
@@ -215,6 +216,8 @@ public sealed class RoslynCilEmitter
                             if (uprop != null)
                             {
                                 string dispType = NormalizeUeTypeName(prop.Type);
+                                string? replicatedUsing = GetStringNamedArg(uprop, "ReplicatedUsing");
+                                bool replicated = GetBoolNamedArg(uprop, "Replicated") || !string.IsNullOrWhiteSpace(replicatedUsing);
                                 int propIndex = props.Count;
                                 props.Add(new DynamicUePropertyMetadata(
                                     Name: prop.Name,
@@ -223,7 +226,8 @@ public sealed class RoslynCilEmitter
                                     BlueprintReadWrite: GetBoolNamedArg(uprop, "BlueprintReadWrite"),
                                     BlueprintReadOnly: GetBoolNamedArg(uprop, "BlueprintReadOnly"),
                                     Category: GetStringNamedArg(uprop, "Category") ?? "AvidScript",
-                                    ReplicatedUsing: GetStringNamedArg(uprop, "ReplicatedUsing")));
+                                    ReplicatedUsing: replicatedUsing,
+                                    Replicated: replicated));
                                 if (prop.GetMethod?.DeclaredAccessibility == Accessibility.Public &&
                                     prop.SetMethod?.DeclaredAccessibility == Accessibility.Public)
                                 {

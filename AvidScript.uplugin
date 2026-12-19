@@ -1,9 +1,9 @@
 {
   "FileVersion": 3,
   "Version": 2,
-  "VersionName": "2.1.0",
+  "VersionName": "2.2.0",
   "FriendlyName": "AvidScript",
-  "Description": "AvidScript 2.1: pure-plugin WasmGC/Wasmtime C# 12 scripting runtime with 16.5ns direct FFI, dynamic UClass structural hot reload, UE gameplay/physics/delegate APIs, Shipping AOT packager, WIT interop, DAP debugging, and AI-native MCP tooling.",
+  "Description": "AvidScript 2.2: pure-plugin WasmGC/Wasmtime C# 12 scripting runtime with 1.00x native tight-loop compute, 14.4ns direct FFI, UE 5.8 dynamic UClass Replication/PushModel/RPC, physical Android ARM64 Zero-JIT AOT, VS Code .vsix (DAP+MCP+UE Bridge), and zero-UHT structural hot reload.",
   "Category": "Scripting",
   "CreatedBy": "Avid",
   "CanContainContent": false,

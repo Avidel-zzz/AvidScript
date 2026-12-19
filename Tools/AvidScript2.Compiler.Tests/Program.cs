@@ -934,8 +934,455 @@ public static class DapDemo
         });
         Console.WriteLine($"  [PASS] 14. Gameplay BCL (Dictionary, HashSet, Math/MathF, C# 12 Interpolation, FTransform) | {bclRes.WasmSizeBytes:N0} B | compile {bclRes.TotalMs:F1}ms");
 
+        // =========================================================================
+        // Suite 15: AvidScript 2.2 Structured CFG Lowering, Loop Rotation, Peephole
+        //           Edge Cases, Irreducible Fallback, NaN Safety, Bytecode Size,
+        //           [UProperty(Replicated)] Metadata, and Tight-Loop Speedup Bench
+        // =========================================================================
+        const string structuredCfgSrc = """
+            using System;
+            using AvidScript;
+
+            public static class StructuredCfgTests
+            {
+                private static int Mix(int a, int b, int c) => (a * 3 + b * 5) ^ c;
+
+                [AvidExport("test_zero_and_neg_loops")]
+                public static int TestZeroAndNegLoops()
+                {
+                    uint acc = 777u;
+                    int zero = 0;
+                    for (int i = 0; i < zero; i++) acc = (acc * 1664525u + 1013904223u) ^ (uint)i;
+                    int neg = -5;
+                    for (int i = 0; i < neg; i++) acc += 100u;
+                    int dw = 0;
+                    do { dw += 13; } while (dw < 0);
+                    return (int)acc + dw; // 777 + 13 = 790
+                }
+
+                [AvidExport("test_nested_break_continue")]
+                public static int TestNestedBreakContinue(int n)
+                {
+                    int total = 0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (i == 2) continue;
+                        if (i == 8) break;
+                        int j = 0;
+                        while (j < n)
+                        {
+                            j++;
+                            if (j == 3) continue;
+                            if (j == 6) break;
+                            total += i * 10 + j;
+                        }
+                    }
+                    // Outer i in {0,1,3,4,5,6,7} (sum=26, count=7)
+                    // Inner j in {1,2,4,5} (sum=12, count=4)
+                    // total = 26 * 10 * 4 + 12 * 7 = 1040 + 84 = 1124
+                    return total;
+                }
+
+                [AvidExport("test_switch_in_loop")]
+                public static int TestSwitchInLoop(int n)
+                {
+                    int acc = 0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        switch (i & 3)
+                        {
+                            case 0: acc += 1; break;
+                            case 1: acc += 10; continue;
+                            case 2: acc += 100; break;
+                            default: acc += 1000; break;
+                        }
+                        acc += 2;
+                    }
+                    // For n=8: two full cycles of (0,1,2,3)
+                    // case 0: +1+2=3; case 1: +10 (continue skips +2); case 2: +100+2=102; case 3: +1000+2=1002
+                    // per cycle = 1117 -> 2 cycles = 2234
+                    return acc;
+                }
+
+                [AvidExport("test_stack_across_branches")]
+                public static int TestStackAcrossBranches(int n)
+                {
+                    int sum = 0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        bool b1 = (i & 1) == 0;
+                        bool b2 = (i % 3) == 0;
+                        sum += Mix(i, (b1 && b2) ? 7 : ((b1 || b2) ? 3 : 1), i + 1);
+                    }
+                    return sum;
+                }
+
+                [AvidExport("test_try_inside_and_outside_loops")]
+                public static int TestTryInsideAndOutsideLoops(int n)
+                {
+                    int sum = 0;
+                    // 1. Tight loop INSIDE try, catch, and finally
+                    try
+                    {
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (i == 15) throw new InvalidOperationException("mid");
+                            sum += i;
+                        }
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        for (int k = 1; k <= 5; k++) sum += k * 10; // +150
+                    }
+                    finally
+                    {
+                        for (int f = 0; f < 4; f++) sum += 1; // +4
+                    }
+
+                    // 2. try/catch/finally INSIDE a loop with continue & break
+                    for (int i = 0; i < 10; i++)
+                    {
+                        try
+                        {
+                            if (i == 2) continue;
+                            if (i == 6) break;
+                            if (i == 4) throw new ArgumentException("four");
+                            sum += i;
+                        }
+                        catch (ArgumentException)
+                        {
+                            sum += 100;
+                        }
+                        finally
+                        {
+                            sum += 1;
+                        }
+                    }
+                    // Part 1: sum(0..14)=105 + 150 + 4 = 259
+                    // Part 2: i=0(+0,+1), i=1(+1,+1), i=2(continue,+1), i=3(+3,+1), i=4(+100,+1), i=5(+5,+1), i=6(break,+1)
+                    // Part 2 total: (0+1+3+100+5) + 7 = 116
+                    // Grand total: 259 + 116 = 375
+                    return sum;
+                }
+
+                [AvidExport("test_irreducible_cfg")]
+                public static int TestIrreducibleCfg(int entryMode)
+                {
+                    // Genuine irreducible two-entry cycle: verifies safe fallback to br_table!
+                    int x = 0;
+                    int steps = 0;
+                    if (entryMode == 0) goto LoopA;
+                    goto LoopB;
+                LoopA:
+                    x += 3;
+                    steps++;
+                    if (steps >= 5) return x;
+                LoopB:
+                    x += 7;
+                    steps++;
+                    if (steps < 5) goto LoopA;
+                    return x;
+                }
+
+                [AvidExport("test_float_nan_branches")]
+                public static int TestFloatNanBranches(int zero)
+                {
+                    float z = (float)zero;
+                    float nan = z / z;
+                    int score = 0;
+                    if (nan < 1.0f) score += 1000; else score += 1;
+                    if (!(nan < 1.0f)) score += 2; else score += 2000;
+                    if (nan >= 1.0f) score += 3000; else score += 4;
+                    if (!(nan >= 1.0f)) score += 8; else score += 4000;
+                    if (nan == nan) score += 5000; else score += 16;
+                    if (nan != nan) score += 32; else score += 6000;
+                    // Loop with NaN condition must execute 0 times!
+                    int trips = 0;
+                    while (nan < 10.0f) { trips++; if (trips > 5) break; }
+                    if (trips == 0) score += 64;
+                    return score; // 1+2+4+8+16+32+64 = 127
+                }
+
+                [AvidExport("test_typed_arrays_and_nulls")]
+                public static int TestTypedArraysAndNulls(int n)
+                {
+                    int[] ints = new int[n];
+                    for (int i = 0; i < ints.Length; i++) ints[i] = i * 2 + 1;
+                    int sum = 0;
+                    for (int i = 0; i < ints.Length; i++) sum += ints[i];
+
+                    byte[] bytes = new byte[4];
+                    bytes[0] = 10; bytes[1] = 20; bytes[2] = 30; bytes[3] = 40;
+                    Array genericArr = bytes;
+                    int lenGeneric = genericArr.Length; // 4
+
+                    string s = "Avid22";
+                    int sLen = s.Length; // 6
+                    string nullStr = null;
+                    int nullCheck = (nullStr == null && s != null) ? 100 : 0;
+
+                    int[] nullInts = null;
+                    if (nullInts == null) nullInts = ints;
+                    int checkNullArr = nullInts.Length == n ? 50 : 0;
+
+                    object[] cov = new string[2];
+                    cov[0] = "ok";
+                    int covBonus = ((string)cov[0] == "ok" && cov.Length == 2) ? 25 : 0;
+
+                    // For n=5: sum = 1+3+5+7+9 = 25; 25 + 4 + 6 + 100 + 50 + 25 = 210
+                    return sum + lenGeneric + sLen + nullCheck + checkNullArr + covBonus;
+                }
+            }
+            """;
+
+        int expectedMix = 0;
+        for (int i = 0; i < 30; i++)
+        {
+            bool b1 = (i & 1) == 0;
+            bool b2 = (i % 3) == 0;
+            int mid = (b1 && b2) ? 7 : ((b1 || b2) ? 3 : 1);
+            expectedMix += ((i * 3 + mid * 5) ^ (i + 1));
+        }
+
+        RunDualVmSuite(compiler, "15a. Structured CFG Edge Cases (nested/break/continue/switch/try/irreducible/NaN/arrays)", structuredCfgSrc, new[]
+        {
+            ("test_zero_and_neg_loops", Array.Empty<int>(), 790),
+            ("test_nested_break_continue", new[] { 12 }, 1124),
+            ("test_switch_in_loop", new[] { 8 }, 2234),
+            ("test_stack_across_branches", new[] { 30 }, expectedMix),
+            ("test_try_inside_and_outside_loops", new[] { 30 }, 375),
+            ("test_irreducible_cfg", new[] { 0 }, 23), // A(3,1)->B(10,2)->A(13,3)->B(20,4)->A(23,5)
+            ("test_irreducible_cfg", new[] { 1 }, 27), // B(7,1)->A(10,2)->B(17,3)->A(20,4)->B(27,5)
+            ("test_float_nan_branches", new[] { 0 }, 127),
+            ("test_typed_arrays_and_nulls", new[] { 5 }, 210),
+        });
+
+        // 15b. Verify [UProperty(Replicated = true)] & [UProperty(ReplicatedUsing = ...)] JSON metadata
+        const string repMetaSrc = """
+            using AvidScript;
+
+            [UClass(Blueprintable = true)]
+            public class ANetTestActor : AvidActor
+            {
+                [UProperty(Replicated = true)]
+                public int Score { get; set; }
+
+                [UProperty(ReplicatedUsing = nameof(OnRep_Health))]
+                public float Health { get; set; }
+
+                [UProperty(EditAnywhere = true)]
+                public float LocalOnly { get; set; }
+
+                public void OnRep_Health() { }
+
+                [AvidExport("net_meta_ping")]
+                public static int Ping() => 1;
+            }
+            """;
+        var repCompile = compiler.Compile(repMetaSrc, "ANetTestActor.cs");
+        AssertTrue("15b. [UProperty(Replicated)] compiles", repCompile.Success && repCompile.WasmBytes != null);
+        AssertEqual("15b. DynamicUeClass property count", 3, repCompile.DynamicUeClasses[0].Properties.Count);
+        var pScore = repCompile.DynamicUeClasses[0].Properties[0];
+        var pHealth = repCompile.DynamicUeClasses[0].Properties[1];
+        var pLocal = repCompile.DynamicUeClasses[0].Properties[2];
+        AssertTrue("15b. Score has Replicated=true, ReplicatedUsing=null", pScore.Replicated && pScore.ReplicatedUsing == null);
+        AssertTrue("15b. Health has Replicated=true, ReplicatedUsing=OnRep_Health", pHealth.Replicated && pHealth.ReplicatedUsing == "OnRep_Health");
+        AssertTrue("15b. LocalOnly has Replicated=false", !pLocal.Replicated && pLocal.ReplicatedUsing == null);
+        string repWasmUtf8 = System.Text.Encoding.UTF8.GetString(repCompile.WasmBytes!);
+        AssertTrue("15b. WASM dynamic_types JSON contains \"replicated\":true and \"replicated\":false",
+            repWasmUtf8.Contains("\"replicated\":true") && repWasmUtf8.Contains("\"replicated\":false"));
+        Console.WriteLine("  [PASS] 15b. [UProperty(Replicated = true)] & ReplicatedUsing JSON Metadata");
+
+        // 15c. Bytecode Inspection & Tight-Loop Speed Verification (Wasmtime Speed+Epoch vs Node V8)
+        const string tightLoopBenchSrc = """
+            using AvidScript;
+            public static class TightLoopBench
+            {
+                [AvidExport("h2h_compute")]
+                public static int H2HCompute(int iterations, int seed)
+                {
+                    uint acc = (uint)seed;
+                    for (int i = 0; i < iterations; i++)
+                    {
+                        acc = (acc * 1664525u + 1013904223u) ^ (uint)i;
+                    }
+                    return (int)acc;
+                }
+
+                [AvidExport("sum_loop")]
+                public static int SumLoop(int n)
+                {
+                    int s = 0;
+                    for (int i = 0; i < n; i++) s += i;
+                    return s;
+                }
+
+                [AvidExport("branch_loop")]
+                public static int BranchLoop(int n)
+                {
+                    int a = 0, b = 0;
+                    for (int i = 0; i < n; i++)
+                    {
+                        if ((i & 1) == 0) a += i;
+                        else b ^= i;
+                    }
+                    return a + b;
+                }
+
+                [AvidExport("nested_loop")]
+                public static int NestedLoop(int n)
+                {
+                    int acc = 0;
+                    for (int i = 0; i < n; i++)
+                        for (int j = 0; j < n; j++)
+                            acc += (i ^ j);
+                    return acc;
+                }
+
+                [AvidExport("arr_sum")]
+                public static int ArrSum(int n)
+                {
+                    int[] arr = new int[n];
+                    for (int i = 0; i < n; i++) arr[i] = i * 3 + 1;
+                    int s = 0;
+                    for (int i = 0; i < n; i++) s += arr[i];
+                    return s;
+                }
+            }
+            """;
+        var tightRes = compiler.Compile(tightLoopBenchSrc, "TightLoopBench.cs");
+        AssertTrue("15c. TightLoopBench compiles", tightRes.Success && tightRes.WasmBytes != null);
+
+        // Verify function #0 (H2HCompute) emits compact structured WASM with ZERO br_table (0x0E) opcodes!
+        var (func0BodySize, func0HasBrTable) = InspectFirstCodeBody(tightRes.WasmBytes!);
+        AssertTrue("15c. H2HCompute WASM body < 80 bytes (was 214B)", func0BodySize > 0 && func0BodySize < 80, $"got {func0BodySize}B");
+        AssertTrue("15c. H2HCompute WASM body has zero br_table dispatch", !func0HasBrTable, "br_table opcode 0x0E found in H2HCompute");
+
+        // Verify bit-for-bit results and measure Wasmtime Speed Tier WITH Epoch Interruption (exact UE 5.8 Speed Tier config!)
+        using (var wtEp = new WasmtimeV45Instance(tightRes.WasmBytes!, useWinch: false, enableEpoch: true, optimizeForSpeed: true, enableInlining: true))
+        {
+            uint refAcc = 42u;
+            for (int i = 0; i < 100000; i++) refAcc = (refAcc * 1664525u + 1013904223u) ^ (uint)i;
+            int expected100k = (int)refAcc;
+            AssertEqual("15c. H2HCompute(100k,42) exact under Speed+Epoch", expected100k, wtEp.CallI32("h2h_compute", 100000, 42));
+
+            int expectedSum = 0; for (int i = 0; i < 1000000; i++) expectedSum += i;
+            AssertEqual("15c. SumLoop(1M) exact under Speed+Epoch", expectedSum, wtEp.CallI32("sum_loop", 1000000));
+
+            int expectedBranchA = 0, expectedBranchB = 0;
+            for (int i = 0; i < 500000; i++) { if ((i & 1) == 0) expectedBranchA += i; else expectedBranchB ^= i; }
+            AssertEqual("15c. BranchLoop(500k) exact under Speed+Epoch", expectedBranchA + expectedBranchB, wtEp.CallI32("branch_loop", 500000));
+
+            int expectedNested = 0;
+            for (int i = 0; i < 500; i++) for (int j = 0; j < 500; j++) expectedNested += (i ^ j);
+            AssertEqual("15c. NestedLoop(500x500) exact under Speed+Epoch", expectedNested, wtEp.CallI32("nested_loop", 500));
+
+            int expectedArr = 0;
+            for (int i = 0; i < 100000; i++) expectedArr += i * 3 + 1;
+            AssertEqual("15c. ArrSum(100k) exact under Speed+Epoch", expectedArr, wtEp.CallI32("arr_sum", 100000));
+
+            double MeasureMedianMs(Action fn)
+            {
+                var samples = new List<double>();
+                for (int r = 0; r < 15; r++)
+                {
+                    long t0 = Stopwatch.GetTimestamp();
+                    fn();
+                    double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+                    if (r >= 3) samples.Add(ms);
+                }
+                samples.Sort();
+                return samples[samples.Count / 2];
+            }
+
+            double lcg100kMs = MeasureMedianMs(() => wtEp.CallI32("h2h_compute", 100000, 42));
+            double sum1mMs = MeasureMedianMs(() => wtEp.CallI32("sum_loop", 1000000));
+            double branch500kMs = MeasureMedianMs(() => wtEp.CallI32("branch_loop", 500000));
+            double nestedMs = MeasureMedianMs(() => wtEp.CallI32("nested_loop", 500));
+            double arr100kMs = MeasureMedianMs(() => wtEp.CallI32("arr_sum", 100000));
+
+            // Also cross-verify all 5 functions bit-exact on Node V8
+            var v8Tight = NodeV8Runner.RunExports(tightRes.WasmBytes!, new[]
+            {
+                ("h2h_compute", new[] { 100000, 42 }),
+                ("sum_loop", new[] { 1000000 }),
+                ("branch_loop", new[] { 500000 }),
+                ("nested_loop", new[] { 500 }),
+                ("arr_sum", new[] { 100000 }),
+            });
+            AssertEqual("15c. Node V8 h2h_compute exact", expected100k, (int)v8Tight["h2h_compute(100000,42)"]);
+            AssertEqual("15c. Node V8 sum_loop exact", expectedSum, (int)v8Tight["sum_loop(1000000)"]);
+            AssertEqual("15c. Node V8 branch_loop exact", expectedBranchA + expectedBranchB, (int)v8Tight["branch_loop(500000)"]);
+            AssertEqual("15c. Node V8 nested_loop exact", expectedNested, (int)v8Tight["nested_loop(500)"]);
+            AssertEqual("15c. Node V8 arr_sum exact", expectedArr, (int)v8Tight["arr_sum(100000)"]);
+
+            Console.WriteLine($"  [PASS] 15c. Tight-Loop Speed+Epoch Bench | H2HCompute body={func0BodySize}B (0 br_table) | LCG100k={lcg100kMs:F3}ms | Sum1M={sum1mMs:F3}ms | Branch500k={branch500kMs:F3}ms | Nested250k={nestedMs:F3}ms | Arr100k={arr100kMs:F3}ms");
+        }
+
         Console.WriteLine($"AvidScript2.Compiler tests: {_passed}/{_total} passed");
         return 0;
+    }
+
+    private static (int BodySize, bool HasBrTable) InspectFirstCodeBody(byte[] wasm)
+    {
+        static uint ReadUleb(byte[] b, ref int p)
+        {
+            uint r = 0; int s = 0;
+            while (true) { byte x = b[p++]; r |= (uint)(x & 0x7F) << s; if ((x & 0x80) == 0) return r; s += 7; }
+        }
+        static int ReadSleb(byte[] b, ref int p)
+        {
+            int r = 0, s = 0; byte x;
+            do { x = b[p++]; r |= (x & 0x7F) << s; s += 7; } while ((x & 0x80) != 0);
+            if (s < 32 && (x & 0x40) != 0) r |= -(1 << s);
+            return r;
+        }
+
+        int pos = 8;
+        while (pos < wasm.Length)
+        {
+            byte id = wasm[pos++];
+            uint sz = ReadUleb(wasm, ref pos);
+            int end = pos + (int)sz;
+            if (id == 10)
+            {
+                _ = ReadUleb(wasm, ref pos); // body count
+                uint bodySize = ReadUleb(wasm, ref pos);
+                int bodyEnd = pos + (int)bodySize;
+                uint localGroups = ReadUleb(wasm, ref pos);
+                for (uint g = 0; g < localGroups; g++)
+                {
+                    _ = ReadUleb(wasm, ref pos);
+                    byte ty = wasm[pos++];
+                    if (ty == 0x63 || ty == 0x64) _ = ReadSleb(wasm, ref pos);
+                }
+                bool hasBrTable = false;
+                while (pos < bodyEnd)
+                {
+                    byte op = wasm[pos++];
+                    switch (op)
+                    {
+                        case 0x02: case 0x03: case 0x04: _ = ReadSleb(wasm, ref pos); break;
+                        case 0x0C: case 0x0D: case 0x10: case 0x20: case 0x21: case 0x22: case 0x23: case 0x24:
+                            _ = ReadUleb(wasm, ref pos); break;
+                        case 0x0E:
+                            hasBrTable = true;
+                            uint cnt = ReadUleb(wasm, ref pos);
+                            for (uint i = 0; i <= cnt; i++) _ = ReadUleb(wasm, ref pos);
+                            break;
+                        case 0x41: _ = ReadSleb(wasm, ref pos); break;
+                        case 0x42:
+                            while ((wasm[pos++] & 0x80) != 0) { }
+                            break;
+                        case 0x43: pos += 4; break;
+                        case 0x44: pos += 8; break;
+                    }
+                }
+                return ((int)bodySize, hasBrTable);
+            }
+            pos = end;
+        }
+        return (0, false);
     }
 
     private static AvidScript2CompileResult RunDualVmSuite(
